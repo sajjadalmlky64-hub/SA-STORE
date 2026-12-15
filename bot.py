@@ -18,6 +18,11 @@ from telegram import (
     InlineKeyboardMarkup
 )
 
+try:
+    from telegram import CopyTextButton
+except ImportError:
+    CopyTextButton = None
+
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -4087,10 +4092,15 @@ async def payment_method_callback(query, context, data):
         c.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?) ON CONFLICT(kind,order_id,uid) DO UPDATE SET method=excluded.method", (kind, order_id, uid, key))
     context.user_data.pop("payment_proof_input", None)
     await query.answer()
+    rows = []
+    if CopyTextButton is not None:
+        rows.append([InlineKeyboardButton("📋 نسخ رقم التحويل", copy_text=CopyTextButton(number))])
+    rows.append([InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")])
     await query.message.reply_text(
-        f"💳 {label} | طلب #{order_id}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n{number}\n"
+        f"💳 {html.escape(label)} | طلب #{order_id}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "بعد ما تحوّل، اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")]]),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(rows),
     )
 
 
