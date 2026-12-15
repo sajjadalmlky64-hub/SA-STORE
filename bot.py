@@ -5,6 +5,7 @@ import math
 import asyncio
 import difflib
 import sqlite3
+import tempfile
 import requests
 
 from datetime import datetime, timezone, timedelta
@@ -19,6 +20,7 @@ from telegram import (
 
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
@@ -5004,17 +5006,122 @@ async def button_handler(
 # POST INIT
 # =========================================================
 
-async def post_init(
-    application: Application
-):
+RAILWAY_STORAGE_ENABLED = bool(os.getenv("RAILWAY_ENVIRONMENT_ID") or os.getenv("RAILWAY_PROJECT_ID"))
+RESTORE_LIMIT = 20 * 1024 * 1024
+RESTORE_TABLES = {
+    "rentals": {"game", "slot", "state", "ends"},
+    "rental_customers": {"game", "slot", "customer"},
+    "rental_delivery": {"game", "slot", "uid", "status"},
+    "loyalty_orders": {"id", "uid", "game", "option", "price", "status"},
+    "coupon_requests": {"id", "code", "uid", "game", "option", "price", "discount", "status"},
+    "coupons": {"code", "uid", "kind", "value", "status"},
+    "orders": {"id", "user_id", "customer_name", "game_name", "product_id"},
+}
 
+
+def verified_storage_mount():
+    if not VOLUME_PATH or not os.path.ismount(VOLUME_PATH):
+        return False
+    root = os.path.realpath(VOLUME_PATH)
+    target = os.path.realpath(DB_FILE)
+    return target != root and os.path.commonpath([root, target]) == root
+
+
+def install_rental_backup(source_name):
+    from pathlib import Path
+    if not verified_storage_mount() or os.path.exists(DB_FILE):
+        raise ValueError("Target storage is not empty and mounted")
+    source = Path(source_name).resolve()
+    if not 16 <= source.stat().st_size <= RESTORE_LIMIT:
+        raise ValueError("Invalid backup size")
+    with source.open("rb") as stream:
+        if stream.read(16) != b"SQLite format 3\x00":
+            raise ValueError("Invalid SQLite header")
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=VOLUME_PATH) as tmp:
+        candidate = os.path.join(tmp, "validated.db")
+        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as original:
+            original.execute("PRAGMA trusted_schema=OFF")
+            if original.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%')").fetchone():
+                raise ValueError("Unsupported database objects")
+            for table, required_columns in RESTORE_TABLES.items():
+                if not original.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    raise ValueError("Missing table")
+                columns = {row[1] for row in original.execute(f'PRAGMA table_info("{table}")')}
+                if not required_columns.issubset(columns):
+                    raise ValueError("Invalid table layout")
+            if original.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("Backup integrity check failed")
+            with sqlite3.connect(candidate) as clean:
+                original.backup(clean)
+        os.chmod(candidate, 0o600)
+        # Atomically install, and never overwrite an existing database.
+        os.link(candidate, DB_FILE)
+
+
+async def require_restored_storage(update, context):
+    if context.application.bot_data.get("storage_ready"):
+        return
+    message = update.message
+    query = update.callback_query
+    is_admin = bool(message and update.effective_chat.type == "private" and str(update.effective_user.id) == str(ADMIN_CHAT_ID))
+    if query:
+        await query.answer("البوت مؤقتاً قيد صيانة التخزين. جرّب لاحقاً.", show_alert=True)
+    elif is_admin and message.text and message.text.split()[0].split("@")[0] == "/restore_backup":
+        if not verified_storage_mount():
+            await message.reply_text("التخزين الدائم بعده مو مربوط. لا ترسل الملف هسه.")
+        elif os.path.exists(DB_FILE):
+            await message.reply_text("قاعدة البيانات موجودة. ما راح أستبدلها.")
+        else:
+            prompt = await message.reply_text("ردّ على هالرسالة بملف النسخة الاحتياطية sa_store_backup.db كمستند. لا ترسله كصورة.", reply_markup=ForceReply())
+            context.user_data["storage_restore_prompt"] = prompt.message_id
+    elif is_admin and message.document and context.user_data.get("storage_restore_prompt") is not None and is_reply_to_rental_prompt(message, context.user_data["storage_restore_prompt"]):
+        if not verified_storage_mount() or os.path.exists(DB_FILE):
+            await message.reply_text("الاسترجاع غير متاح حالياً. ما تغيّر أي ملف.")
+        elif message.document.file_size is not None and message.document.file_size > RESTORE_LIMIT:
+            await message.reply_text("ملف النسخة أكبر من الحجم المسموح. ما تغيّر أي ملف.")
+        else:
+            installed = False
+            try:
+                with tempfile.TemporaryDirectory(prefix=".incoming-", dir=VOLUME_PATH) as tmp:
+                    incoming = os.path.join(tmp, "backup.db")
+                    telegram_file = await context.bot.get_file(message.document.file_id)
+                    await telegram_file.download_to_drive(incoming)
+                    install_rental_backup(incoming)
+                    installed = True
+                await start_store_runtime(context.application)
+            except Exception as error:
+                print("SA STORE STORAGE RESTORE:", type(error).__name__, flush=True)
+                if installed:
+                    await message.reply_text("النسخة انحفظت بس تشغيل قاعدة البيانات توقف. لا تعيد الرفع؛ خبر الإدارة.")
+                else:
+                    await message.reply_text("ما تم استرجاع الملف. تأكد إنها النسخة الصحيحة من البوت وحاول ترد على رسالة الاسترجاع من جديد.")
+            else:
+                context.user_data.pop("storage_restore_prompt", None)
+                await message.reply_text("✅ استرجعت قاعدة البيانات على التخزين الدائم وفتحت الطلبات من جديد.")
+    elif message and message.text and message.text.startswith("/start"):
+        await message.reply_text("البوت مؤقتاً قيد صيانة التخزين. جرّب لاحقاً." + (" للإدارة: /restore_backup" if is_admin else ""))
+    raise ApplicationHandlerStop
+
+
+async def post_init(application: Application):
+    if RAILWAY_STORAGE_ENABLED and not (verified_storage_mount() and os.path.isfile(DB_FILE)):
+        print("SA STORE STORAGE: waiting for verified volume and admin backup", flush=True)
+        return
+    await start_store_runtime(application)
+
+
+async def start_store_runtime(application: Application):
+    if application.bot_data.get("storage_ready"):
+        return
     init_database()
+    contest_init()
     catalog_load()
     with sqlite3.connect(DB_FILE) as c:
         c.execute("""INSERT INTO rentals(game,slot,state,ends)
             SELECT game,slot,'hold',0 FROM (SELECT game,slot FROM rental_customers UNION SELECT game,slot FROM rental_delivery) WHERE 1
             ON CONFLICT(game,slot) DO UPDATE SET state='hold',ends=0 WHERE rentals.state='free'""")
 
+    application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
 
@@ -5034,9 +5141,6 @@ async def post_init(
 # =========================================================
 
 def main():
-
-    init_database()
-    contest_init()
 
     application = (
         Application.builder()
@@ -5066,6 +5170,8 @@ def main():
         )
     )
 
+    application.add_handler(MessageHandler(filters.ALL, require_restored_storage), group=-5)
+    application.add_handler(CallbackQueryHandler(require_restored_storage), group=-5)
     application.add_handler(MessageHandler(filters.ALL, audience_track), group=-3)
     application.add_handler(CallbackQueryHandler(audience_track), group=-3)
     application.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, catalog_input), group=-2)
