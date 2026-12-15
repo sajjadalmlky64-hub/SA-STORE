@@ -12,6 +12,7 @@ from collections import Counter
 
 from telegram import (
     Update,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup
 )
@@ -2706,6 +2707,9 @@ async def start(
     await contest_join(update, context)
     # ابدأ جلسة اختيار منصة جديدة عند كل /start حتى لا تبقى المنصة القديمة عالقة.
     context.user_data.pop("platform", None)
+    context.user_data.pop("rental_customer_input", None)
+    context.user_data.pop("rental_days_input", None)
+    context.user_data.pop("payment_proof_input", None)
 
     buttons = [
         [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
@@ -2803,6 +2807,11 @@ async def admin_orders_command(
 # استقبال الرابط أو اسم اللعبة
 # =========================================================
 
+def is_reply_to_rental_prompt(message, prompt_id):
+    reply = message.reply_to_message
+    return bool(reply and reply.message_id == prompt_id)
+
+
 async def handle_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -2816,7 +2825,9 @@ async def handle_message(
     if pending_days and str(update.effective_user.id)==str(ADMIN_CHAT_ID):
         if not text.isdecimal() or len(text)>4 or not 0<=int(text)<=3650:
             await update.message.reply_text('أرسل عدد الأيام من 0 إلى 3650.'); return
-        i,slot=pending_days
+        i,slot,prompt_id=pending_days
+        if not is_reply_to_rental_prompt(update.message, prompt_id):
+            return
         days=int(text)
         rental_set(i,slot,'active' if days else 'hold',days)
         context.user_data.pop('rental_days_input',None)
@@ -2826,7 +2837,9 @@ async def handle_message(
     if pending and str(update.effective_user.id)==str(ADMIN_CHAT_ID):
         if not text or len(text)>300:
             await update.message.reply_text('أرسل اسم أو رابط لا يتجاوز 300 حرف.'); return
-        i,slot=pending
+        i,slot,prompt_id=pending
+        if not is_reply_to_rental_prompt(update.message, prompt_id):
+            return
         with sqlite3.connect(DB_FILE) as c:
             c.execute('BEGIN IMMEDIATE')
             c.execute("INSERT INTO rentals VALUES(?,?,'hold',0) ON CONFLICT(game,slot) DO UPDATE SET state='hold',ends=0 WHERE rentals.state='free'",(i,slot))
@@ -3699,7 +3712,7 @@ async def coupon_handler(query, context):
             rid=c.execute("INSERT INTO coupon_requests(code,uid,game,option,price,discount,status) VALUES(?,?,?,?,?,?,'pending')",(code,uid,i,o,price,discount)).lastrowid
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب كوبون جديد #{rid}\n{RENTALS[i][0]}\nالمطلوب {price-discount:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'cp:review:{rid}')]))
         except Exception: pass
-        await show(f'تم تسجيل الطلب #{rid}\nالمطلوب {price-discount:,} دينار\nتواصل مع الإدارة للدفع: {ORDER_URL}\nالكوبون محجوز حتى الموافقة أو الرفض.',[b('كوبوناتي','cp:mine')]); return
+        await show(f'تم تسجيل الطلب #{rid}\nالمطلوب {price-discount:,} دينار\nتواصل مع الإدارة للدفع: {ORDER_URL}\nالكوبون محجوز حتى الموافقة أو الرفض.',[b('📸 إرسال إثبات الدفع',f'payproof:cp:{rid}'),b('كوبوناتي','cp:mine')]); return
     await query.answer('خيار غير صالح')
 
 
@@ -3772,12 +3785,67 @@ async def loyalty_handler(query, context):
             rid=c.execute("INSERT INTO loyalty_orders(uid,game,option,price,status) VALUES(?,?,?,?,'pending')",(uid,i,o,price)).lastrowid
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{RENTALS[i][0]}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
         except Exception: pass
-        await show(f'تم تسجيل طلب #{rid}\nالمطلوب {price:,} دينار\nتواصل للدفع: {ORDER_URL}',[b('مكافآتي','lo:mine'),b('رجوع','rent:list:0')]); return
+        await show(f'تم تسجيل طلب #{rid}\nالمطلوب {price:,} دينار\nتواصل للدفع: {ORDER_URL}',[b('📸 إرسال إثبات الدفع',f'payproof:lo:{rid}'),b('مكافآتي','lo:mine'),b('رجوع','rent:list:0')]); return
     await query.answer('خيار غير صالح')
+
+
+def pending_payment_order(kind, order_id, uid):
+    if kind not in ('cp', 'lo'):
+        return None
+    sql = (
+        "SELECT game, price-discount FROM coupon_requests WHERE id=? AND uid=? AND status='pending'"
+        if kind == 'cp' else
+        "SELECT game, price FROM loyalty_orders WHERE id=? AND uid=? AND status='pending'"
+    )
+    with sqlite3.connect(DB_FILE) as c:
+        return c.execute(sql, (order_id, uid)).fetchone()
+
+
+async def payment_proof_prompt(query, context, data):
+    _, kind, raw_id = data.split(':')
+    if query.message.chat.type != 'private' or not raw_id.isascii() or not raw_id.isdecimal() or len(raw_id) > 18:
+        await query.answer('الطلب غير صالح', show_alert=True)
+        return
+    order_id = int(raw_id)
+    if not pending_payment_order(kind, order_id, query.from_user.id):
+        await query.answer('هذا الطلب مو بانتظار الدفع', show_alert=True)
+        return
+    await query.answer()
+    prompt = await query.message.reply_text(f'ردّ على هالرسالة بصورة إثبات الدفع لطلب #{order_id}. الصورة تروح للإدارة للمراجعة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
+    context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id)
+
+
+async def submit_payment_proof(update, context):
+    pending = context.user_data.get('payment_proof_input')
+    if not pending or not is_reply_to_rental_prompt(update.message, pending[2]):
+        return False
+    kind, order_id, _ = pending
+    uid = update.effective_user.id
+    order = pending_payment_order(kind, order_id, uid)
+    if not order:
+        context.user_data.pop('payment_proof_input', None)
+        await update.message.reply_text('هذا الطلب لم يعد بانتظار الدفع.')
+        return True
+    game, amount = order
+    label = 'كوبون' if kind == 'cp' else 'إيجار'
+    try:
+        await context.bot.copy_message(
+            ADMIN_CHAT_ID, update.effective_chat.id, update.message.message_id,
+            caption=f'📸 إثبات دفع — {label} #{order_id}\n{RENTALS[game][0]}\nالمبلغ المطلوب: {amount:,} دينار\nحساب الزبون: {uid}',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('مراجعة الطلب', callback_data=f'{kind}:review:{order_id}')]]),
+        )
+    except Exception as e:
+        print('PAYMENT PROOF:', type(e).__name__)
+        await update.message.reply_text('ما وصل الإثبات للإدارة. حاول ترد على طلب الصورة مرة ثانية.')
+        return True
+    context.user_data.pop('payment_proof_input', None)
+    await update.message.reply_text('وصل إثبات الدفع للإدارة. انتظر مراجعة الطلب.')
+    return True
 
 
 async def rental_photo(update, context):
     if update.effective_chat.type != 'private': return
+    if await submit_payment_proof(update, context): return
     uid=update.effective_user.id
     with sqlite3.connect(DB_FILE) as c:
         rows=c.execute("SELECT d.game,d.slot FROM rental_delivery d JOIN rentals r USING(game,slot) WHERE d.uid=? AND d.status IN ('waiting','sent') AND r.state='download'",(uid,)).fetchall()
@@ -3874,18 +3942,18 @@ async def rental_handler(query, data, context):
             slot=parts[3]
             if slot not in ('p','s'):
                 await query.answer('خيار غير صالح'); return
-            context.user_data['rental_days_input']=(i,slot)
             await query.answer()
-            await query.edit_message_text(f'أرسل عدد الأيام المتبقية من الآن لـ {name} — {"أساسي" if slot=="p" else "ثانوي"}. صفر يعني إبقاء الحساب محجوزاً لحين الاسترجاع.',reply_markup=InlineKeyboardMarkup(b('إلغاء',f'rent:manage:{i}')))
+            prompt = await query.message.reply_text(f'ردّ على هالرسالة بعدد الأيام المتبقية لـ {name} — {"أساسي" if slot=="p" else "ثانوي"}. صفر يبقي الحساب محجوزاً. للإلغاء اضغط أي زر بالقائمة أو اكتب /start.',reply_markup=ForceReply())
+            context.user_data['rental_days_input']=(i,slot,prompt.message_id)
             return
         if action in ('customer','clearcustomer'):
             slot=parts[3]
             if slot not in ('p','s'):
                 await query.answer('خيار غير صالح'); return
             if action=='customer':
-                context.user_data['rental_customer_input']=(i,slot)
                 await query.answer()
-                await query.edit_message_text(f'أرسل اسم أو رابط الزبون — {name} / {"أساسي" if slot=="p" else "ثانوي"}\nأو اضغط إلغاء.',reply_markup=InlineKeyboardMarkup(b('إلغاء',f'rent:manage:{i}')))
+                prompt = await query.message.reply_text(f'ردّ على هالرسالة باسم أو رابط الزبون — {name} / {"أساسي" if slot=="p" else "ثانوي"}. حفظ الزبون يحجز الحساب إذا كان متاحاً. للإلغاء اضغط أي زر بالقائمة أو اكتب /start.',reply_markup=ForceReply())
+                context.user_data['rental_customer_input']=(i,slot,prompt.message_id)
                 return
             with sqlite3.connect(DB_FILE) as c:
                 c.execute('DELETE FROM rental_customers WHERE game=? AND slot=?',(i,slot))
@@ -3963,6 +4031,10 @@ async def button_handler(
 
     if data.startswith("cp:"):
         await coupon_handler(query, context)
+        return
+
+    if data.startswith("payproof:"):
+        await payment_proof_prompt(query, context, data)
         return
 
     if data.startswith("rent:"):
