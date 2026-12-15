@@ -5541,6 +5541,16 @@ async def start_store_runtime(application: Application):
         if activated is not None:
             print(f"SA STORE RENTAL AVAILABILITY: {activated[0]} games, {activated[1]} slots opened", flush=True)
 
+    with sqlite3.connect(DB_FILE) as c:
+        inventory = {}
+        for game, slot, state in c.execute("SELECT game,slot,state FROM rentals"):
+            if 0 <= game < len(RENTALS) and game not in HIDDEN_RENTALS and slot in ("p", "s"):
+                inventory[(game, slot)] = state
+    available = {game for (game, _), state in inventory.items() if state == "free"}
+    methods = configured_rental_payments()
+    present = sum(bool(os.getenv(env)) for _, env in RENTAL_PAYMENT_METHODS.values())
+    print(f"SA STORE HEALTH: {len(available)} games available; {len(inventory)} rental status rows; {len(methods)} methods enabled; {present} payment variables loaded", flush=True)
+
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
