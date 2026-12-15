@@ -199,6 +199,7 @@ def init_database():
     cursor.execute("CREATE TABLE IF NOT EXISTS coupon_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, discount INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_config (method TEXT PRIMARY KEY, destination TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     connection.commit()
     connection.close()
 
@@ -3792,6 +3793,47 @@ async def coupon_create(update, context):
         result='تم إنشاء الكوبون لكن تعذر إرساله؛ يظهر للزبون في كوبوناتي بعد تشغيل البوت.'
     await update.message.reply_text(f'{result}\n{code}')
 
+def rental_order_display_name(user):
+    import unicodedata
+    username = getattr(user, "username", None)
+    if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+        return "@" + username
+    name = getattr(user, "full_name", None)
+    if not name:
+        name = " ".join(x for x in (getattr(user, "first_name", None), getattr(user, "last_name", None)) if x)
+    name = " ".join("".join(c for c in name if not unicodedata.category(c).startswith("C")).split())
+    return name[:120] or str(user.id)
+
+
+def save_rental_order_customer(connection, kind, order_id, user):
+    connection.execute("INSERT OR REPLACE INTO rental_order_customer_names VALUES(?,?,?,?)",
+                       (kind, order_id, user.id, rental_order_display_name(user)))
+
+
+def stored_rental_order_name(connection, kind, order_id, uid):
+    row = connection.execute("SELECT display_name FROM rental_order_customer_names WHERE kind=? AND order_id=? AND uid=?",
+                             (kind, order_id, uid)).fetchone()
+    return row[0] if row else None
+
+
+async def fetch_legacy_rental_order_name(kind, order_id, bot):
+    sql = ("SELECT uid FROM coupon_requests WHERE id=? AND status='pending'" if kind == "cp" else
+           "SELECT uid FROM loyalty_orders WHERE id=? AND status='pending'")
+    with sqlite3.connect(DB_FILE) as c:
+        row = c.execute(sql, (order_id,)).fetchone()
+        if not row:
+            return None
+        uid = row[0]
+        name = stored_rental_order_name(c, kind, order_id, uid)
+    if name:
+        return uid, name
+    try:
+        user = await bot.get_chat(uid, read_timeout=5, connect_timeout=5)
+        return uid, rental_order_display_name(user)
+    except Exception:
+        return uid, str(uid)
+
+
 async def show_rental_order_menu(query, msg, rows):
     await query.answer()
     markup = InlineKeyboardMarkup(rows)
@@ -3833,6 +3875,7 @@ async def coupon_handler(query, context):
         rid,owner,i,o,price,discount,status=r; slot,days,_=coupon_price(i,o)
         await show(f'طلب {rid}\nزبون {owner}\n{RENTALS[i][0]} — {slot} — {days} يوم\nالسعر {price:,}\nالخصم {discount:,}\nالمطلوب {price-discount:,} دينار\n{status}',[b('موافقة بعد الدفع','cp:approve:'+str(rid)),b('رفض','cp:reject:'+str(rid)),b('رجوع','cp:admin')]); return
     if action in ('approve','reject','revoke'):
+        display = await fetch_legacy_rental_order_name("cp", int(p[2]), context.bot) if action == 'approve' else None
         with coupon_db() as c:
             c.execute('BEGIN IMMEDIATE')
             if action=='revoke':
@@ -3846,7 +3889,7 @@ async def coupon_handler(query, context):
                     if not state or state[0]!='free': await query.answer('الحساب غير متوفر',show_alert=True); return
                     c.execute("INSERT OR REPLACE INTO rentals VALUES(?,?,'download',0)",(i,slot))
                     c.execute('INSERT OR REPLACE INTO rental_delivery VALUES(?,?,?,?)',(i,slot,owner,'waiting'))
-                    c.execute('INSERT OR REPLACE INTO rental_customers VALUES(?,?,?)',(i,slot,str(owner)))
+                    c.execute('INSERT OR REPLACE INTO rental_customers VALUES(?,?,?)',(i,slot,display[1] if display and display[0] == owner else str(owner)))
                 c.execute('UPDATE coupons SET status=? WHERE code=?',('used' if action=='approve' else 'available',code)); c.execute('UPDATE coupon_requests SET status=? WHERE id=?',('approved' if action=='approve' else 'rejected',int(p[2])))
         if owner:
             try: await context.bot.send_message(owner,'تم قبول طلب الإيجار. أرسل صورة باركود تسجيل الدخول من جهازك هنا.' if action=='approve' else 'تم رفض الطلب، كوبونك متاح مجدداً.')
@@ -3880,6 +3923,7 @@ async def coupon_handler(query, context):
             changed=c.execute("UPDATE coupons SET status='pending' WHERE code=? AND uid=? AND status='available'",(code,uid)).rowcount
             if not changed: await query.answer('الكوبون محجوز أو مستخدم',show_alert=True); return
             rid=c.execute("INSERT INTO coupon_requests(code,uid,game,option,price,discount,status) VALUES(?,?,?,?,?,?,'pending')",(code,uid,i,o,price,discount)).lastrowid
+            save_rental_order_customer(c, "cp", rid, query.from_user)
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب كوبون جديد #{rid}\n{RENTALS[i][0]}\nالمطلوب {price-discount:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'cp:review:{rid}')]))
         except Exception: pass
         instruction, payment_rows = payment_checkout_options('cp', rid)
@@ -3908,6 +3952,7 @@ async def loyalty_handler(query, context):
         await show('طلبات الإيجار المدفوعة بالسعر الكامل — أكد بعد استلام الدفع فقط',rows+[b('رجوع','rent:list:0')]); return
     if action in ('review','approve','reject'):
         rid=int(p[2]); reward=None
+        display = await fetch_legacy_rental_order_name("lo", rid, context.bot) if action == 'approve' else None
         with coupon_db() as c:
             c.execute('BEGIN IMMEDIATE')
             r=c.execute('SELECT uid,game,option,price,status FROM loyalty_orders WHERE id=?',(rid,)).fetchone()
@@ -3918,7 +3963,7 @@ async def loyalty_handler(query, context):
                 if not state or state[0]!='free': await query.answer('الحساب غير متوفر',show_alert=True); return
                 c.execute("INSERT OR REPLACE INTO rentals VALUES(?,?,'download',0)",(i,slot))
                 c.execute('INSERT OR REPLACE INTO rental_delivery VALUES(?,?,?,?)',(i,slot,owner,'waiting'))
-                c.execute('INSERT OR REPLACE INTO rental_customers VALUES(?,?,?)',(i,slot,str(owner)))
+                c.execute('INSERT OR REPLACE INTO rental_customers VALUES(?,?,?)',(i,slot,display[1] if display and display[0] == owner else str(owner)))
                 c.execute("UPDATE loyalty_orders SET status='approved' WHERE id=?",(rid,))
                 c.execute('INSERT INTO loyalty(uid,count) VALUES(?,1) ON CONFLICT(uid) DO UPDATE SET count=count+1',(owner,))
                 n=c.execute('SELECT count FROM loyalty WHERE uid=?',(owner,)).fetchone()[0]
@@ -3954,6 +3999,7 @@ async def loyalty_handler(query, context):
             old=c.execute("SELECT id FROM loyalty_orders WHERE uid=? AND game=? AND option=? AND status='pending'",(uid,i,o)).fetchone()
             if old: await query.answer('عندك طلب قيد المراجعة',show_alert=True); return
             rid=c.execute("INSERT INTO loyalty_orders(uid,game,option,price,status) VALUES(?,?,?,?,'pending')",(uid,i,o,price)).lastrowid
+            save_rental_order_customer(c, "lo", rid, query.from_user)
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{RENTALS[i][0]}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
         except Exception: pass
         instruction, payment_rows = payment_checkout_options('lo', rid)
@@ -4301,7 +4347,7 @@ async def rental_handler(query, data, context):
             await query.answer('تم تسجيل التنبيه، نراسلك عند التوفر',show_alert=True); return
         if action in ('set','confirm'):
             slot,state=parts[3:5]; days=int(parts[5])
-            if slot not in ('p','s') or state not in ('free','download','active','hold') or (state=='active' and days not in ((d1,d2) if slot=='p' else (d3,))):
+            if slot not in ('p','s') or state not in ('free','active','hold') or (state=='active' and days not in ((d1,d2) if slot=='p' else (d3,))):
                 await query.answer('خيار غير صالح',show_alert=True); return
             if action=='set':
                 await query.answer(); await query.edit_message_text(f'تأكيد تغيير حالة {name} — {"أساسي" if slot=="p" else "ثانوي"} إلى {dict(free="متوفر",download="جاري التحميل",active=f"تأجير {days} يوم",hold="غير متوفر")[state]}؟',reply_markup=InlineKeyboardMarkup([*b('تأكيد',f'rent:confirm:{i}:{slot}:{state}:{days}'),*b('إلغاء',f'rent:manage:{i}')])) ; return
@@ -4316,7 +4362,7 @@ async def rental_handler(query, data, context):
                 rows+=b(f'📅 {label}: تعديل الأيام المتبقية',f'rent:days:{i}:{slot}')
                 rows+=b(f'✏️ {label}: إضافة / تعديل الزبون',f'rent:customer:{i}:{slot}')
                 rows+=b(f'🗑 {label}: حذف الزبون',f'rent:clearcustomer:{i}:{slot}')
-                for state,title in [('download','تحميل'),('free','متوفر'),('hold','غير متوفر')]: rows+=b(f'{label}: {title}',f'rent:set:{i}:{slot}:{state}:0')
+                for state,title in [('free','متوفر'),('hold','غير متوفر')]: rows+=b(f'{label}: {title}',f'rent:set:{i}:{slot}:{state}:0')
                 for days in options: rows+=b(f'{label}: بدء {days} يوم',f'rent:set:{i}:{slot}:active:{days}')
         elif any(rental_state(i,s).startswith('🟢') for s in ('p','s')):
             rows+=b('🛒 اطلب التأجير',f'lo:options:{i}')
