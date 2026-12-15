@@ -5110,6 +5110,36 @@ async def post_init(application: Application):
     await start_store_runtime(application)
 
 
+def enable_unconfirmed_rental_inventory():
+    # One-time owner-authorized availability activation on the durable database.
+    migration = "enable-unconfirmed-rentals-2026-12-15"
+    with sqlite3.connect(DB_FILE, timeout=15) as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY)")
+        if c.execute("SELECT 1 FROM store_migrations WHERE name=?", (migration,)).fetchone():
+            return None
+        protected = set(c.execute("SELECT game,slot FROM rental_customers UNION SELECT game,slot FROM rental_delivery"))
+        for table in ("loyalty_orders", "coupon_requests"):
+            for game, option in c.execute(f"SELECT game,option FROM {table} WHERE status='pending'"):
+                slots = ("p", "s") if option not in (0, 1, 2) else ("s" if option == 2 else "p",)
+                protected.update((game, slot) for slot in slots)
+        opened = set()
+        opened_slots = 0
+        for game, row in enumerate(RENTALS):
+            if game in HIDDEN_RENTALS:
+                continue
+            _, _, d1, p1, d2, p2, d3, p3 = row
+            supported = (("p", (d1 > 0 and p1 > 0) or (d2 > 0 and p2 > 0)), ("s", d3 > 0 and p3 > 0))
+            for slot, enabled in supported:
+                if enabled and (game, slot) not in protected:
+                    created = c.execute("INSERT OR IGNORE INTO rentals(game,slot,state,ends) VALUES(?,?,'free',0)", (game, slot)).rowcount
+                    if created:
+                        opened.add(game)
+                        opened_slots += 1
+        c.execute("INSERT INTO store_migrations VALUES(?)", (migration,))
+        return len(opened), opened_slots
+
+
 async def start_store_runtime(application: Application):
     if application.bot_data.get("storage_ready"):
         return
@@ -5120,6 +5150,11 @@ async def start_store_runtime(application: Application):
         c.execute("""INSERT INTO rentals(game,slot,state,ends)
             SELECT game,slot,'hold',0 FROM (SELECT game,slot FROM rental_customers UNION SELECT game,slot FROM rental_delivery) WHERE 1
             ON CONFLICT(game,slot) DO UPDATE SET state='hold',ends=0 WHERE rentals.state='free'""")
+
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        activated = enable_unconfirmed_rental_inventory()
+        if activated is not None:
+            print(f"SA STORE RENTAL AVAILABILITY: {activated[0]} games, {activated[1]} slots opened", flush=True)
 
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
