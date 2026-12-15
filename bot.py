@@ -3631,12 +3631,22 @@ async def coupon_create(update, context):
         result='تم إنشاء الكوبون لكن تعذر إرساله؛ يظهر للزبون في كوبوناتي بعد تشغيل البوت.'
     await update.message.reply_text(f'{result}\n{code}')
 
+async def show_rental_order_menu(query, msg, rows):
+    await query.answer()
+    markup = InlineKeyboardMarkup(rows)
+    if query.message.text is None:
+        # A payment proof is a photo. Telegram cannot edit it into a text menu.
+        await query.message.reply_text(msg, reply_markup=markup)
+    else:
+        await query.edit_message_text(msg, reply_markup=markup)
+
+
 async def coupon_handler(query, context):
     p=query.data.split(':'); action=p[1]; uid=query.from_user.id
     admin=str(uid)==str(ADMIN_CHAT_ID)
     def b(t,d): return [InlineKeyboardButton(t,callback_data=d)]
     async def show(msg,rows):
-        await query.answer(); await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
+        await show_rental_order_menu(query, msg, rows)
     if action in ('admin','revoke','approve','reject') and not admin:
         await query.answer('غير مصرح',show_alert=True); return
     if action in ('mine','admin'):
@@ -3720,7 +3730,7 @@ async def loyalty_handler(query, context):
     p=query.data.split(':'); action=p[1]; uid=query.from_user.id
     def b(t,d): return [InlineKeyboardButton(t,callback_data=d)]
     async def show(msg,rows):
-        await query.answer(); await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
+        await show_rental_order_menu(query, msg, rows)
     if action in ('admin','review','approve','reject') and str(uid)!=str(ADMIN_CHAT_ID):
         await query.answer('غير مصرح',show_alert=True); return
     if action=='mine':
