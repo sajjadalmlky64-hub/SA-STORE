@@ -1285,6 +1285,148 @@ def _ps_product_id_from_url(url):
     return match.group(1) if match else None
 
 
+class PSLinkMatchError(ValueError):
+    pass
+
+
+PS_STORE_LINK = re.compile(
+    r"(?<![\w.@/-])(?:https?://)?store\.playstation\.com/"
+    r"(?P<locale>[a-z]{2,3}(?:-[a-z]{4})?-[a-z]{2})/"
+    r"(?P<kind>product|concept)/(?P<item>[a-z0-9_-]{1,90})(?![\w-])",
+    re.I,
+)
+PS_SKU_PATTERN = re.compile(r"[A-Z]{2}\d{4}-[A-Z0-9]{9}_00-[A-Z0-9_-]{1,55}", re.I)
+PS_CONCEPT_PATTERN = re.compile(r"\d{1,15}")
+
+
+def _ps_store_page_metadata(locale, kind, item, expected_key):
+    # Rebuild from validated IDs; never follow a user-supplied hostname or redirects.
+    url = f"{PS_STORE_BASE}/{locale}/{kind}/{item}"
+    response = SESSION.get(
+        url, headers={"Accept": "text/html,application/xhtml+xml",
+                      "Accept-Language": "en-GB,en;q=0.9",
+                      "User-Agent": HEADERS["User-Agent"]},
+        timeout=10, allow_redirects=False,
+    )
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise PSLinkMatchError("Unexpected Sony page redirect")
+    match = re.search(r'<script\b[^>]*\bid=["\x27]__NEXT_DATA__["\x27][^>]*>(.*?)</script\s*>',
+                      response.text, re.I | re.S)
+    if not match:
+        raise PSLinkMatchError("Sony storefront metadata absent")
+    import json
+    try:
+        data = json.loads(match.group(1))
+        props = data["props"]["pageProps"]
+        id_field = "productId" if kind == "product" else "conceptId"
+        if str(props.get(id_field, "")).upper() != item.upper() or props.get("locale") != locale:
+            raise PSLinkMatchError("Sony returned a different regional page")
+        cache = {}
+        for part in ("game-title", "cta", "editions", "star-rating", "info"):
+            body = props.get("batarangs", {}).get(part, {}).get("text") or ""
+            for payload in re.findall(r'<script\b[^>]*>(.*?)</script\s*>', body, re.I | re.S):
+                try:
+                    records = json.loads(payload).get("cache", {})
+                except (ValueError, AttributeError):
+                    continue
+                for key, value in records.items():
+                    if key.startswith(("Product:", "Concept:")) and isinstance(value, dict):
+                        cache.setdefault(key, {}).update(value)
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        if isinstance(error, PSLinkMatchError):
+            raise
+        raise PSLinkMatchError("Unrecognized Sony storefront metadata") from error
+    if expected_key not in cache:
+        raise PSLinkMatchError("Sony has no matching product or concept")
+    return cache
+
+
+def _ps_concept_ref(product):
+    ref = (product.get("concept") or {}).get("__ref", "")
+    key = ref.removeprefix("Concept:")
+    if ref.startswith("Concept:") and PS_CONCEPT_PATTERN.fullmatch(key):
+        return key
+    raise PSLinkMatchError("Product has no verified concept")
+
+
+def _ps_edition_signature(product):
+    import unicodedata
+    def normalize(value):
+        value = unicodedata.normalize("NFKC", str(value).replace("™", "").replace("®", ""))
+        return " ".join(re.findall(r"\w+", value.casefold()))
+    name = normalize(product.get("name") or "")
+    edition = product.get("edition")
+    platforms = product.get("platforms")
+    classification = product.get("storeDisplayClassification")
+    if (not name or not isinstance(edition, dict) or "name" not in edition or
+            not isinstance(platforms, list) or not platforms or not classification):
+        return None
+    return name, normalize(edition.get("name") or ""), tuple(sorted(set(map(str, platforms)))), classification
+
+
+def _ps_turkish_concept_products(concept_id):
+    concept_ref = "Concept:" + concept_id
+    records = _ps_store_page_metadata("en-tr", "concept", concept_id, concept_ref)
+    candidates = {}
+    entries = records[concept_ref].get("products")
+    if not isinstance(entries, list) or not entries:
+        raise PSLinkMatchError("Sony returned no Turkish editions")
+    for entry in entries:
+        ref = entry.get("__ref", "") if isinstance(entry, dict) else ""
+        sku = ref.removeprefix("Product:")
+        product = records.get(ref)
+        if (not ref.startswith("Product:") or not PS_SKU_PATTERN.fullmatch(sku) or
+                not product or _ps_concept_ref(product) != concept_id or
+                _ps_edition_signature(product) is None):
+            raise PSLinkMatchError("Incomplete Turkish edition list")
+        candidates[sku] = product
+    return candidates
+
+
+def resolve_playstation_store_link(text):
+    match = PS_STORE_LINK.search(text)
+    if not match:
+        raise PSLinkMatchError("Not a recognized Sony product link")
+    locale = match.group("locale").lower()
+    kind = match.group("kind").lower()
+    item = match.group("item").upper()
+    if kind == "concept":
+        if not PS_CONCEPT_PATTERN.fullmatch(item):
+            raise PSLinkMatchError("Malformed concept ID")
+        candidates = _ps_turkish_concept_products(item)
+        if len(candidates) != 1:
+            raise PSLinkMatchError("No unique Turkish edition for this concept")
+        sku, product = next(iter(candidates.items()))
+        return sku, product.get("name")
+    if not PS_SKU_PATTERN.fullmatch(item):
+        raise PSLinkMatchError("Malformed product ID")
+    if locale.endswith("-tr"):
+        return item, None
+
+    # Prefer English within the input market so regional title translations
+    # are not compared against Turkey's English text.
+    market = locale.rsplit("-", 1)[-1]
+    input_locale = "en-" + market
+    key = "Product:" + item
+    try:
+        source = _ps_store_page_metadata(input_locale, "product", item, key)[key]
+    except (PSLinkMatchError, requests.RequestException):
+        if locale == input_locale:
+            raise
+        source = _ps_store_page_metadata(locale, "product", item, key)[key]
+    signature = _ps_edition_signature(source)
+    if signature is None:
+        raise PSLinkMatchError("Source product is missing edition information")
+    candidates = _ps_turkish_concept_products(_ps_concept_ref(source))
+    matches = [(sku, product) for sku, product in candidates.items()
+               if _ps_edition_signature(product) == signature]
+    if len(matches) != 1:
+        raise PSLinkMatchError("No exact and unique Turkish product edition")
+    sku, product = matches[0]
+    return sku, product["name"]
+
+
 def search_playstation_games(query, top=8):
     # Sony's public Chihiro search endpoint; TR/tr selects Turkish store and TRY.
     from urllib.parse import quote
@@ -2883,12 +3025,21 @@ async def handle_message(
         # =================================================
         if platform == "playstation":
             if "store.playstation.com" in text.lower():
-                product_id = _ps_product_id_from_url(text)
-                if not product_id:
-                    raise Exception("رابط PlayStation غير واضح أو لا يحتوي على Product ID")
-                info = await asyncio.to_thread(
-                    get_playstation_game_info, product_id, None, text
-                )
+                try:
+                    product_id, product_name = await asyncio.to_thread(resolve_playstation_store_link, text)
+                except (PSLinkMatchError, requests.RequestException):
+                    await processing.edit_text(
+                        "ما گدرت أطابق نفس الإصدار بالستور التركي. أرسل رابط المنتج التركي المباشر "
+                        "اللي بيه /product/، حتى ما أعطيك سعر إصدار ثاني."
+                    )
+                    return
+                try:
+                    info = await asyncio.to_thread(get_playstation_game_info, product_id, product_name)
+                except Exception as error:
+                    print("PS LINK PRICE UNAVAILABLE:", product_id, type(error).__name__, flush=True)
+                    await processing.edit_text("لكيت رابط المنتج التركي، بس سعره مو متاح هسه. جرّب الرابط من الستور أو ارجع بعدين.")
+                    return
+                print("PS LINK RESOLVED:", product_id, flush=True)
                 PS_SEARCH_CACHE[product_id] = info
                 message, keyboard = create_playstation_result(info)
                 await processing.edit_text(message, parse_mode="HTML", reply_markup=keyboard)
