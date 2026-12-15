@@ -192,6 +192,8 @@ def init_database():
     cursor.execute("CREATE TABLE IF NOT EXISTS loyalty_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS coupons (code TEXT PRIMARY KEY, uid INTEGER NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS coupon_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, discount INTEGER NOT NULL, status TEXT NOT NULL)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_config (method TEXT PRIMARY KEY, destination TEXT NOT NULL)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     connection.commit()
     connection.close()
 
@@ -2854,6 +2856,7 @@ async def start(
     context.user_data.pop("rental_customer_input", None)
     context.user_data.pop("rental_days_input", None)
     context.user_data.pop("payment_proof_input", None)
+    context.user_data.pop("payment_config_input", None)
 
     buttons = [
         [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
@@ -3784,12 +3787,21 @@ async def coupon_create(update, context):
         result='تم إنشاء الكوبون لكن تعذر إرساله؛ يظهر للزبون في كوبوناتي بعد تشغيل البوت.'
     await update.message.reply_text(f'{result}\n{code}')
 
+async def show_rental_order_menu(query, msg, rows):
+    await query.answer()
+    markup = InlineKeyboardMarkup(rows)
+    if query.message.text is None:
+        await query.message.reply_text(msg, reply_markup=markup)
+    else:
+        await query.edit_message_text(msg, reply_markup=markup)
+
+
 async def coupon_handler(query, context):
     p=query.data.split(':'); action=p[1]; uid=query.from_user.id
     admin=str(uid)==str(ADMIN_CHAT_ID)
     def b(t,d): return [InlineKeyboardButton(t,callback_data=d)]
     async def show(msg,rows):
-        await query.answer(); await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
+        await show_rental_order_menu(query, msg, rows)
     if action in ('admin','revoke','approve','reject') and not admin:
         await query.answer('غير مصرح',show_alert=True); return
     if action in ('mine','admin'):
@@ -3865,7 +3877,8 @@ async def coupon_handler(query, context):
             rid=c.execute("INSERT INTO coupon_requests(code,uid,game,option,price,discount,status) VALUES(?,?,?,?,?,?,'pending')",(code,uid,i,o,price,discount)).lastrowid
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب كوبون جديد #{rid}\n{RENTALS[i][0]}\nالمطلوب {price-discount:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'cp:review:{rid}')]))
         except Exception: pass
-        await show(f'تم تسجيل الطلب #{rid}\nالمطلوب {price-discount:,} دينار\nتواصل مع الإدارة للدفع: {ORDER_URL}\nالكوبون محجوز حتى الموافقة أو الرفض.',[b('📸 إرسال إثبات الدفع',f'payproof:cp:{rid}'),b('كوبوناتي','cp:mine')]); return
+        instruction, payment_rows = payment_checkout_options('cp', rid)
+        await show(f'تم تسجيل الطلب #{rid}\nالمطلوب {price-discount:,} دينار\n{instruction}\nالكوبون محجوز حتى الموافقة أو الرفض.',payment_rows+[b('كوبوناتي','cp:mine')]); return
     await query.answer('خيار غير صالح')
 
 
@@ -3873,7 +3886,7 @@ async def loyalty_handler(query, context):
     p=query.data.split(':'); action=p[1]; uid=query.from_user.id
     def b(t,d): return [InlineKeyboardButton(t,callback_data=d)]
     async def show(msg,rows):
-        await query.answer(); await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
+        await show_rental_order_menu(query, msg, rows)
     if action in ('admin','review','approve','reject') and str(uid)!=str(ADMIN_CHAT_ID):
         await query.answer('غير مصرح',show_alert=True); return
     if action=='mine':
@@ -3938,8 +3951,147 @@ async def loyalty_handler(query, context):
             rid=c.execute("INSERT INTO loyalty_orders(uid,game,option,price,status) VALUES(?,?,?,?,'pending')",(uid,i,o,price)).lastrowid
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{RENTALS[i][0]}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
         except Exception: pass
-        await show(f'تم تسجيل طلب #{rid}\nالمطلوب {price:,} دينار\nتواصل للدفع: {ORDER_URL}',[b('📸 إرسال إثبات الدفع',f'payproof:lo:{rid}'),b('مكافآتي','lo:mine'),b('رجوع','rent:list:0')]); return
+        instruction, payment_rows = payment_checkout_options('lo', rid)
+        await show(f'تم تسجيل طلب #{rid}\nالمطلوب {price:,} دينار\n{instruction}',payment_rows+[b('مكافآتي','lo:mine'),b('رجوع','rent:list:0')]); return
     await query.answer('خيار غير صالح')
+
+
+RENTAL_PAYMENT_METHODS = {
+    "zain": ("زين كاش", "SA_PAY_ZAIN_CASH"),
+    "qi": ("كي كارد", "SA_PAY_QI_CARD"),
+    "asia": ("رصيد آسيا", "SA_PAY_ASIACELL"),
+    "fib": ("FIB", "SA_PAY_FIB"),
+}
+
+
+def valid_payment_destination(value, method):
+    import unicodedata
+    digits = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in value)
+    compact = re.sub(r"[\s-]+", "", digits).upper()
+    if not compact:
+        return ""
+    if re.fullmatch(r"\+?[0-9]{8,15}", compact):
+        return compact
+    if method == "fib" and re.fullmatch(r"IQ[0-9]{2}[A-Z0-9]{15,25}", compact):
+        return compact
+    raise ValueError("Invalid payment destination")
+
+
+def configured_rental_payments():
+    with sqlite3.connect(DB_FILE) as c:
+        overrides = dict(c.execute("SELECT method,destination FROM rental_payment_config"))
+    result = {}
+    for key, (label, env) in RENTAL_PAYMENT_METHODS.items():
+        try:
+            number = valid_payment_destination(overrides.get(key, os.getenv(env, "")), key)
+        except ValueError:
+            continue
+        if number:
+            result[key] = (label, number)
+    return result
+
+
+def payment_checkout_options(kind, order_id):
+    options = configured_rental_payments()
+    if not options:
+        return f"تواصل ويه الإدارة للدفع: {ORDER_URL}", [[InlineKeyboardButton("📸 إرسال إثبات الدفع", callback_data=f"payproof:{kind}:{order_id}")]]
+    return "💳 اختار طريقة الدفع حتى يطلعلك رقم التحويل:", [
+        [InlineKeyboardButton(label, callback_data=f"paymethod:{kind}:{order_id}:{key}")]
+        for key, (label, _) in options.items()
+    ]
+
+
+def payment_admin_markup():
+    active = configured_rental_payments()
+    rows = []
+    for key, (label, _) in RENTAL_PAYMENT_METHODS.items():
+        status = f"ينتهي بـ {active[key][1][-4:]}" if key in active else "متوقف"
+        rows.append([InlineKeyboardButton(f"{label}: {status}", callback_data=f"paycfg:edit:{key}")])
+    rows.append([InlineKeyboardButton("رجوع", callback_data="rent:admin:0")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def payment_admin_command(update, context):
+    if update.effective_chat.type != "private" or str(update.effective_user.id) != str(ADMIN_CHAT_ID):
+        return
+    context.user_data.pop("payment_config_input", None)
+    await update.message.reply_text("اختار طريقة الدفع لتعديل رقم الاستلام:", reply_markup=payment_admin_markup())
+
+
+async def payment_admin_callback(query, context, data):
+    if query.message.chat.type != "private" or str(query.from_user.id) != str(ADMIN_CHAT_ID):
+        await query.answer("غير مصرح", show_alert=True)
+        return
+    await query.answer()
+    if data == "paycfg:menu":
+        await query.edit_message_text("اختار طريقة الدفع لتعديل رقم الاستلام:", reply_markup=payment_admin_markup())
+        return
+    key = data.removeprefix("paycfg:edit:")
+    if not data.startswith("paycfg:edit:") or key not in RENTAL_PAYMENT_METHODS:
+        return
+    label = RENTAL_PAYMENT_METHODS[key][0]
+    prompt = await query.message.reply_text(
+        f"ردّ برقم الاستلام المخصص للتحويل عبر {label}. اكتب «إيقاف» لتعطيل الطريقة. "
+        "الرقم راح يظهر للزبون؛ لا ترسل رمز تحقق أو معلومات البطاقة السرية.",
+        reply_markup=ForceReply(),
+    )
+    context.user_data["payment_config_input"] = (key, prompt.message_id)
+
+
+async def payment_admin_input(update, context):
+    pending = context.user_data.get("payment_config_input")
+    if (not pending or update.effective_chat.type != "private" or
+            str(update.effective_user.id) != str(ADMIN_CHAT_ID) or
+            not is_reply_to_rental_prompt(update.message, pending[1])):
+        return
+    key = pending[0]
+    value = update.message.text.strip()
+    try:
+        number = "" if value in ("إيقاف", "ايقاف") else valid_payment_destination(value, key)
+        if not number and value not in ("إيقاف", "ايقاف"):
+            raise ValueError("Empty destination")
+    except ValueError:
+        await update.message.reply_text("الرقم مو بصيغة مقبولة. ردّ على الرسالة الأصلية برقم الاستلام، أو اكتب «إيقاف».")
+        raise ApplicationHandlerStop
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("INSERT INTO rental_payment_config VALUES(?,?) ON CONFLICT(method) DO UPDATE SET destination=excluded.destination", (key, number))
+    context.user_data.pop("payment_config_input", None)
+    await update.message.reply_text("انحفظ التعديل.", reply_markup=payment_admin_markup())
+    raise ApplicationHandlerStop
+
+
+def chosen_payment_method(kind, order_id, uid):
+    with sqlite3.connect(DB_FILE) as c:
+        row = c.execute("SELECT method FROM rental_payment_choices WHERE kind=? AND order_id=? AND uid=?", (kind, order_id, uid)).fetchone()
+    return row[0] if row and row[0] in RENTAL_PAYMENT_METHODS else None
+
+
+async def payment_method_callback(query, context, data):
+    parts = data.split(":")
+    if len(parts) != 4:
+        await query.answer("الطلب غير صالح", show_alert=True)
+        return
+    _, kind, raw_id, key = parts
+    if query.message.chat.type != "private" or not re.fullmatch(r"[0-9]{1,18}", raw_id):
+        await query.answer("الطلب غير صالح", show_alert=True)
+        return
+    order_id = int(raw_id)
+    uid = query.from_user.id
+    order = pending_payment_order(kind, order_id, uid)
+    method = configured_rental_payments().get(key)
+    if not order or not method:
+        await query.answer("الطلب أو طريقة الدفع مو متاحة حالياً", show_alert=True)
+        return
+    label, number = method
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?) ON CONFLICT(kind,order_id,uid) DO UPDATE SET method=excluded.method", (kind, order_id, uid, key))
+    context.user_data.pop("payment_proof_input", None)
+    await query.answer()
+    await query.message.reply_text(
+        f"💳 {label} | طلب #{order_id}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n{number}\n"
+        "بعد ما تحوّل، اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")]]),
+    )
 
 
 def pending_payment_order(kind, order_id, uid):
@@ -3955,24 +4107,41 @@ def pending_payment_order(kind, order_id, uid):
 
 
 async def payment_proof_prompt(query, context, data):
-    _, kind, raw_id = data.split(':')
-    if query.message.chat.type != 'private' or not raw_id.isascii() or not raw_id.isdecimal() or len(raw_id) > 18:
+    parts = data.split(":")
+    if len(parts) not in (3, 4):
+        await query.answer('الطلب غير صالح', show_alert=True)
+        return
+    _, kind, raw_id = parts[:3]
+    if query.message.chat.type != 'private' or not re.fullmatch(r"[0-9]{1,18}", raw_id):
         await query.answer('الطلب غير صالح', show_alert=True)
         return
     order_id = int(raw_id)
-    if not pending_payment_order(kind, order_id, query.from_user.id):
+    uid = query.from_user.id
+    if not pending_payment_order(kind, order_id, uid):
         await query.answer('هذا الطلب مو بانتظار الدفع', show_alert=True)
         return
+    chosen = chosen_payment_method(kind, order_id, uid)
+    key = parts[3] if len(parts) == 4 else None
+    if key is None and configured_rental_payments():
+        _, rows = payment_checkout_options(kind, order_id)
+        await query.answer()
+        await query.message.reply_text('اختار طريقة الدفع أولاً:', reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if key is not None and (not chosen or key != chosen):
+        await query.answer("اختار آخر طريقة دفع حدّدتها لنفس الطلب", show_alert=True)
+        return
     await query.answer()
-    prompt = await query.message.reply_text(f'ردّ على هالرسالة بصورة إثبات الدفع لطلب #{order_id}. الصورة تروح للإدارة للمراجعة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
-    context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id)
+    label = RENTAL_PAYMENT_METHODS[key][0] if key else None
+    suffix = f" عبر {label}" if label else ""
+    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب #{order_id}{suffix}. الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
+    context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id, label)
 
 
 async def submit_payment_proof(update, context):
     pending = context.user_data.get('payment_proof_input')
     if not pending or not is_reply_to_rental_prompt(update.message, pending[2]):
         return False
-    kind, order_id, _ = pending
+    kind, order_id, _, method_label = pending
     uid = update.effective_user.id
     order = pending_payment_order(kind, order_id, uid)
     if not order:
@@ -3984,7 +4153,7 @@ async def submit_payment_proof(update, context):
     try:
         await context.bot.copy_message(
             ADMIN_CHAT_ID, update.effective_chat.id, update.message.message_id,
-            caption=f'📸 إثبات دفع — {label} #{order_id}\n{RENTALS[game][0]}\nالمبلغ المطلوب: {amount:,} دينار\nحساب الزبون: {uid}',
+            caption=f'📸 إثبات دفع — {label} #{order_id}\n{RENTALS[game][0]}\nالمبلغ المطلوب: {amount:,} دينار\nطريقة الدفع: {method_label or "مراجعة يدوية"}\nحساب الزبون: {uid}',
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('مراجعة الطلب', callback_data=f'{kind}:review:{order_id}')]]),
         )
     except Exception as e:
@@ -4081,7 +4250,7 @@ async def rental_handler(query, data, context):
         if page: nav.append(InlineKeyboardButton('⬅️ السابق',callback_data=f'rent:{action}:{page-1}'))
         if start+10<len(RENTALS): nav.append(InlineKeyboardButton('التالي ➡️',callback_data=f'rent:{action}:{page+1}'))
         if nav: rows.append(nav)
-        if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💾 نسخة احتياطية','rent:backup')
+        if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
         if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine')
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
         rows+=b('رجوع','platform:playstation')
@@ -4164,6 +4333,7 @@ async def button_handler(
         return
 
     data = query.data or ""
+    context.user_data.pop("payment_config_input", None)
     context.user_data.pop("rental_customer_input", None)
     context.user_data.pop("rental_days_input", None)
 
@@ -4184,6 +4354,14 @@ async def button_handler(
 
     if data.startswith("cp:"):
         await coupon_handler(query, context)
+        return
+
+    if data.startswith("paycfg:"):
+        await payment_admin_callback(query, context, data)
+        return
+
+    if data.startswith("paymethod:"):
+        await payment_method_callback(query, context, data)
         return
 
     if data.startswith("payproof:"):
@@ -5360,6 +5538,8 @@ def main():
     application.add_handler(CallbackQueryHandler(require_restored_storage), group=-5)
     application.add_handler(MessageHandler(filters.ALL, audience_track), group=-3)
     application.add_handler(CallbackQueryHandler(audience_track), group=-3)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, payment_admin_input), group=-4)
+    application.add_handler(CommandHandler("payment_methods", payment_admin_command))
     application.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, catalog_input), group=-2)
     application.add_handler(CommandHandler("giveaway_create", contest_create))
     application.add_handler(CommandHandler("coupon", coupon_create))
