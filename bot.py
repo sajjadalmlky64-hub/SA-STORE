@@ -3834,6 +3834,25 @@ async def fetch_legacy_rental_order_name(kind, order_id, bot):
         return uid, str(uid)
 
 
+def rental_duration_options(i):
+    states = {slot: rental_state(i, slot) for slot in ("p", "s")}
+    options = []
+    for option in range(3):
+        slot, days, price = coupon_price(i, option)
+        if states[slot].startswith("🟢") and days > 0 and price > 0:
+            options.append((option, slot, days, price))
+    return options, states
+
+
+def no_rental_duration_text(i, states):
+    print(f"SA STORE RENTAL MENU: no available duration for catalog item {i}", flush=True)
+    return (
+        f"{RENTALS[i][0]}\n"
+        "ماكو مدة إيجار متاحة لهاللعبة هسه. حدّث الحالة أو فعّل تنبيه التوفر من صفحة اللعبة.\n"
+        f"الأساسي: {states['p']}\nالثانوي: {states['s']}"
+    )
+
+
 async def show_rental_order_menu(query, msg, rows):
     await query.answer()
     markup = InlineKeyboardMarkup(rows)
@@ -3907,10 +3926,14 @@ async def coupon_handler(query, context):
     i=int(p[3]);
     if not 0<=i<len(RENTALS) or i in HIDDEN_RENTALS: await query.answer('خيار غير صالح'); return
     if action=='options':
-        rows=[]
-        for o in range(3):
-            slot,days,price=coupon_price(i,o)
-            if rental_state(i,slot).startswith('🟢'): rows.append(b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price-coupon_discount(price,kind,value):,} دينار',f'cp:request:{code}:{i}:{o}'))
+        options, states = rental_duration_options(i)
+        if not options:
+            await show(no_rental_duration_text(i, states), [
+                b('🔄 تحديث الحالة', query.data),
+                b('رجوع', f'cp:games:{code}:{i//10}'),
+            ]); return
+        rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price-coupon_discount(price,kind,value):,} دينار',
+                  f'cp:request:{code}:{i}:{o}') for o, slot, days, price in options]
         await show(RENTALS[i][0]+'\nاختار مدة الإيجار والسعر بعد الخصم',rows+[b('رجوع',f'cp:games:{code}:{i//10}')]); return
     if action=='request':
         o=int(p[4]);
@@ -3984,10 +4007,14 @@ async def loyalty_handler(query, context):
         i=int(p[2]);
         if not 0<=i<len(RENTALS) or i in HIDDEN_RENTALS: await query.answer('خيار غير صالح'); return
         if action=='options':
-            rows=[]
-            for o in range(3):
-                slot,days,price=coupon_price(i,o)
-                if rental_state(i,slot).startswith('🟢'): rows.append(b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price:,} دينار',f'lo:request:{i}:{o}'))
+            options, states = rental_duration_options(i)
+            if not options:
+                await show(no_rental_duration_text(i, states), [
+                    b('🔄 تحديث الحالة', f'lo:options:{i}'),
+                    b('🔔 صفحة اللعبة وتنبيه التوفر', f'rent:game:{i}'),
+                ]); return
+            rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price:,} دينار',
+                      f'lo:request:{i}:{o}') for o, slot, days, price in options]
             await show(RENTALS[i][0]+'\nاختار مدة الإيجار',rows+[b('رجوع',f'rent:game:{i}')]); return
         o=int(p[3]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
