@@ -6051,6 +6051,9 @@ async def start_store_runtime(application: Application):
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        from rental_bundle_announcement import send_rental_bundle_announcement
+        application.create_task(send_rental_bundle_announcement(application, DB_FILE))
 
     application.create_task(
         alert_loop(
