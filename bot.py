@@ -2978,10 +2978,13 @@ def store_help_button():
 
 def store_help_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎮 شلون أستأجر؟", callback_data="help:rent"),
-         InlineKeyboardButton("💳 طرق الدفع", callback_data="help:pay")],
-        [InlineKeyboardButton("📸 إثبات التحويل", callback_data="help:proof"),
-         InlineKeyboardButton("🏷️ عروض الإيجار", callback_data="rent:sale:0")],
+        [InlineKeyboardButton("🔗 من وين أجيب رابط اللعبة؟", callback_data="help:links")],
+        [InlineKeyboardButton("🔎 البحث عن السعر", callback_data="help:buy"),
+         InlineKeyboardButton("🎟️ الاشتراكات", callback_data="help:sub")],
+        [InlineKeyboardButton("🔔 التنبيهات والمفضلة", callback_data="help:saved")],
+        [InlineKeyboardButton("🎮 الإيجار والدفع", callback_data="help:rent"),
+         InlineKeyboardButton("🏷️ العروض والمكافآت", callback_data="help:rewards")],
+        [InlineKeyboardButton("🎁 المسابقات", callback_data="help:contest")],
         [InlineKeyboardButton("💬 اسأل عن لعبة أو طريقة الاستخدام", callback_data="help:ask")],
         [InlineKeyboardButton("👤 تواصل ويه الإدارة", url=ORDER_URL)],
         [InlineKeyboardButton("رجوع", callback_data="platform:choose")],
@@ -2989,11 +2992,53 @@ def store_help_menu():
 
 
 def store_help_answer(topic):
+    if topic in ("links","pslink","xblink"):
+        platforms = {
+            "pslink": ("PlayStation", "https://store.playstation.com/tr-tr/pages/latest", "متجر PlayStation التركي"),
+            "xblink": ("Xbox", "https://www.xbox.com/tr-TR/games/browse", "متجر Xbox التركي"),
+        }
+        name,url,label = platforms.get(topic,("PlayStation أو Xbox",None,None))
+        rows = ([[InlineKeyboardButton(label,url=url)]] if url else [
+            [InlineKeyboardButton("متجر PlayStation التركي",url=platforms["pslink"][1])],
+            [InlineKeyboardButton("متجر Xbox التركي",url=platforms["xblink"][1])]])
+        rows.append([InlineKeyboardButton("ارجع لاختيار المنصة",callback_data="platform:choose")])
+        return (f"🔗 رابط لعبة {name}:\n"
+                "١. افتح المتجر من الزر وابحث عن اسم اللعبة.\n"
+                "٢. افتح صفحة اللعبة نفسها واختار النسخة اللي تريدها، مو صفحة نتائج البحث.\n"
+                "٣. من شريط عنوان المتصفح انسخ الرابط، أو اضغط «مشاركة» وبعدها «نسخ الرابط».\n"
+                "٤. ارجع للبوت، اختار المنصة والصق الرابط برسالة عادية.\n\n"
+                "ما عندك رابط؟ اكتب اسم اللعبة بالإنكليزي ويه اسم النسخة إذا تعرفه.",rows)
+    if topic in ("sub","psplus","gpass"):
+        rows = []
+        if topic != "gpass":
+            rows.append([InlineKeyboardButton("PlayStation Plus",callback_data="psplus_menu")])
+        if topic != "psplus":
+            rows.append([InlineKeyboardButton("Xbox Game Pass",callback_data="gpass_menu")])
+        return ("🎟️ افتح الاشتراك المطلوب من الزر. البوت يعرض الأنواع والمدد والأسعار. "
+                "اختار الباقة والمدة قبل متابعة الطلب.",rows)
+    if topic == "saved":
+        return ("🔔 من نتيجة سعر اللعبة، اضغط «نبهني إذا نزل السعر» إذا الزر ظاهر. "
+                "وتكدر تحفظ اللعبة بالمفضلة أو ترجع لآخر عمليات البحث.\n"
+                "للإيجار: إذا الحساب مو متاح، افتح صفحة اللعبة وفعّل «نبهني عند توفر» للحساب اللي تريده.",
+                [[InlineKeyboardButton("⭐ ألعابي المفضلة",callback_data="favlist"),
+                  InlineKeyboardButton("🕘 آخر بحث",callback_data="recentlist")],
+                 [InlineKeyboardButton("🎮 تأجير الألعاب",callback_data="rent:list:0")]])
+    if topic == "rewards":
+        return ("🏷️ بقسم العروض تگدر تشوف خصومات الإيجار الحالية. إذا عندك كوبون، افتح «كوبوناتي». "
+                "شوف تقدمك من «مكافآتي». الكوبون والعرض ما ينحسبن سوا.",
+                [[InlineKeyboardButton("خصومات الإيجار",callback_data="rent:sale:0")],
+                 [InlineKeyboardButton("كوبوناتي",callback_data="cp:mine"),
+                  InlineKeyboardButton("مكافآتي",callback_data="lo:mine")]])
+    if topic == "contest":
+        return ("🎁 افتح «المسابقات» حتى تشوف إذا أكو مسابقة فعّالة وشروط المشاركة.",
+                [[InlineKeyboardButton("افتح المسابقات",callback_data="give:show")]])
     if topic == "rent":
         return ("🎮 شلون تستأجر:\n١. افتح «تأجير الألعاب» واختار اللعبة.\n"
                 "٢. اختار الحساب والمدة المتاحة.\n٣. اختار طريقة الدفع ودز سكرين التحويل من زر الطلب.\n"
                 "٤. انتظر قبول الإدارة. أيام التحميل لا تحتسب من مدة الإيجار.",
-                [[InlineKeyboardButton("🎮 افتح قائمة الإيجار", callback_data="rent:list:0")]])
+                [[InlineKeyboardButton("🎮 افتح قائمة الإيجار", callback_data="rent:list:0")],
+                 [InlineKeyboardButton("طرق الدفع",callback_data="help:pay"),
+                  InlineKeyboardButton("إثبات التحويل",callback_data="help:proof")]])
     if topic == "pay":
         active = configured_rental_payments()
         methods = "، ".join(label for label, _ in active.values())
@@ -3008,8 +3053,11 @@ def store_help_answer(topic):
         return ("إذا سؤالك عن طلبك الحالي أو تسجيل الدخول، تواصل ويه الإدارة من الزر. "
                 "لا تدز كلمة مرور أو رمز تحقق للدليل.", [])
     if topic == "buy":
-        return ("اختار PlayStation أو Xbox وبعدها دز اسم اللعبة أو رابط المتجر بالرسالة العادية حتى تبحث عن السعر.",
-                [[InlineKeyboardButton("اختار المنصة", callback_data="platform:choose")]])
+        return ("🔎 اختار PlayStation أو Xbox، وبعدها دز اسم اللعبة أو رابط صفحتها بالمتجر برسالة عادية. "
+                "إذا طلعلك أكثر من إصدار، اختار النسخة المطلوبة حتى تشوف سعرها من المتجر التركي.",
+                [[InlineKeyboardButton("PlayStation",callback_data="platform:playstation"),
+                  InlineKeyboardButton("Xbox",callback_data="platform:xbox")],
+                 [InlineKeyboardButton("شلون أجيب الرابط؟",callback_data="help:links")]])
     return ("ما لقيت جواب أكيد. جرّب تكتب اسم اللعبة أو تسأل «شلون أستأجر؟»، وتكدر تراسل الإدارة من الزر.", [])
 
 
@@ -3028,7 +3076,7 @@ async def store_help_callback(query, context, data):
     topic = data.split(":",1)[1]
     if topic == "home":
         await query.answer()
-        body = "❓ دليل SA STORE\nاختار موضوع، أو اكتب سؤالك عن الإيجار وألعاب الكتالوج."
+        body = "❓ دليل SA STORE\nاختار موضوع أو اسأل عن الروابط والأسعار والاشتراكات والإيجار وباقي الخدمات."
         if query.message.text is None:
             await query.message.reply_text(body,reply_markup=store_help_menu())
         else:
@@ -3041,13 +3089,13 @@ async def store_help_callback(query, context, data):
     if topic == "ask":
         await query.answer()
         prompt = await query.message.reply_text(
-            "ردّ على هالرسالة باسم اللعبة أو سؤال، مثل «شلون أدز سكرين التحويل؟» أو «أكو ألعاب أقل من ٥ آلاف؟».\n"
+            "ردّ على هالرسالة باسم اللعبة أو سؤال، مثل «شلون أجيب رابط لعبة إكس بوكس؟» أو «وين اشتراك بلس؟».\n"
             "لا تكتب كلمة مرور، رقم تحويل أو بيانات حساب.",
             reply_markup=ForceReply(selective=True),
         )
         context.user_data["store_help_prompt"] = (query.message.chat.id,prompt.message_id,datetime.now(timezone.utc).timestamp())
         return
-    if topic not in ("rent","pay","proof","account","buy"):
+    if topic not in ("rent","pay","proof","account","buy","links","pslink","xblink","sub","psplus","gpass","saved","rewards","contest"):
         await query.answer("خيار غير صالح")
         return
     await query.answer()
@@ -3141,6 +3189,25 @@ async def store_help_reply(update,context,text):
     q = store_help_normalize(text[:256])
     if len(text)>256 or re.search(r"(?:\d[\s\-]*){7,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",text) or re.search(r"كلمه (?:مرور|السر)|رمز تحقق|حسابي|طلبي|password|otp",q):
         result = store_help_answer("account")
+    elif re.search(r"\b(?:رابط|لينك|link)\b",q):
+        if re.search(r"\b(?:xbox|اكس|اكسبوكس|اكس بوكس)\b",q):
+            result = store_help_answer("xblink")
+        elif re.search(r"\b(?:playstation|بلايستيشن|بلاستيشن|بليستيشن|بلاي ستيشن|ps4|ps5)\b",q):
+            result = store_help_answer("pslink")
+        else:
+            result = store_help_answer("links")
+    elif re.search(r"\b(?:game pass|كيم باس|جيم باس|جيم باث|قيم باس)\b",q):
+        result = store_help_answer("gpass")
+    elif re.search(r"\b(?:بلس|ps plus|playstation plus)\b",q):
+        result = store_help_answer("psplus")
+    elif re.search(r"\b(?:اشتراك|اشتراكات|باقه|باقات)\b",q):
+        result = store_help_answer("sub")
+    elif re.search(r"مفضل|تنبيه|نبهني|آخر بحث|اخر بحث|عمليات البحث|نزل السعر",q):
+        result = store_help_answer("saved")
+    elif re.search(r"مسابقه|مسابقات|جائزه|سحب",q):
+        result = store_help_answer("contest")
+    elif re.search(r"كوبون|مكاف",q):
+        result = store_help_answer("rewards")
     elif re.search(r"سكرين|اثبات|ايصال|صوره التحويل|وصل التحويل",q):
         result = store_help_answer("proof")
     elif re.search(r"\b(?:ادفع|الدفع|تحويل|زين كاش|كي كارد|رصيد اسيا|fib)\b",q):
