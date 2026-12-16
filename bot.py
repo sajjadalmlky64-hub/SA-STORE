@@ -197,6 +197,9 @@ def init_database():
     cursor.execute("CREATE TABLE IF NOT EXISTS loyalty_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS coupons (code TEXT PRIMARY KEY, uid INTEGER NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS coupon_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, discount INTEGER NOT NULL, status TEXT NOT NULL)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_sale_state (campaign TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_runs (campaign TEXT PRIMARY KEY)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_recipients (campaign TEXT NOT NULL, uid INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(campaign,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_config (method TEXT PRIMARY KEY, destination TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
@@ -3770,6 +3773,133 @@ def coupon_price(i, option):
     r=RENTALS[i]
     return [('p',r[2],r[3]*1000),('p',r[4],r[5]*1000),('s',r[6],r[7]*1000)][option]
 
+# Each offer is tied to the signed-off duration and original price.
+RENTAL_SALE_CAMPAIGN = "december-2026"
+RENTAL_SALE_PRICES = {
+    "Forza Horizon 5": ((10, 5, 3), (20, 10, 7), (15, 5, 3)),
+    "Silent Hill Townfall": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "Wolverine": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "The Blood of Dawnwalker": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "Call of Duty Modern Warfare 4": ((10, 13, 6), (15, 17, 9), (15, 12, 6)),
+    "Phantom Blade Zero": ((10, 13, 6), (15, 17, 9), (15, 12, 6)),
+    "Horizon Forbidden West": ((15, 5, 3), (30, 10, 7), (20, 5, 3)),
+    "Borderlands 4": ((15, 5, 3), (30, 10, 7), (20, 5, 3)),
+    "Mortal Shell II": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "The First Berserker Khazan": ((15, 9, 6), (30, 13, 9), (20, 9, 6)),
+    "Sekiro": ((15, 5, 3), (30, 9, 6), (20, 5, 3)),
+    "Resonance: A Plague Tale Legacy": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "Silent Hill f": ((20, 9, 6), (30, 13, 9), (30, 9, 6)),
+    "Death Stranding 2": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+    "Assassin’s Creed Mirage Deluxe": (None, (30, 7, 5), (30, 7, 5)),
+    "Clair Obscur Expedition 33": ((10, 9, 6), (20, 13, 9), (15, 9, 6)),
+}
+
+
+def rental_sale_enabled(connection):
+    row = connection.execute("SELECT enabled FROM rental_sale_state WHERE campaign=?", (RENTAL_SALE_CAMPAIGN,)).fetchone()
+    return row is None or row[0] == 1
+
+
+def rental_offer_price(i, option, enabled):
+    slot, days, original = coupon_price(i, option)
+    if enabled:
+        offers = RENTAL_SALE_PRICES.get(RENTALS[i][0])
+        deal = offers[option] if offers else None
+        if deal and (days, original) == (deal[0], deal[1] * 1000) and 0 < deal[2] * 1000 < original:
+            return slot, days, original, deal[2] * 1000
+    return slot, days, original, original
+
+
+def has_rental_sale(i, enabled):
+    return enabled and any((price := rental_offer_price(i, o, enabled))[2] > price[3] for o in range(3))
+
+
+def rental_price_label(original, current):
+    if current < original:
+        return f"🔥 {current:,} دينار (بدل {original:,})"
+    return f"{current:,} دينار"
+
+
+# Time-limited, one-time announcement. Only the existing private bot audience,
+# and only when the live catalog contains at least one enabled sale.
+RENTAL_ANNOUNCEMENT_END = datetime(2026, 12, 16, 21, 0, tzinfo=timezone.utc)
+
+
+async def send_rental_sale_announcement(application):
+    import base64
+    from pathlib import Path
+    from telegram.error import BadRequest, Forbidden, RetryAfter
+
+    if datetime.now(timezone.utc) >= RENTAL_ANNOUNCEMENT_END:
+        return
+    try:
+        banner = base64.b64decode(Path(__file__).with_name("rental_sale_banner.jpg.b64").read_bytes(), validate=True)
+        if not banner.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Not a JPEG")
+    except (OSError, ValueError):
+        print("SA STORE RENTAL ANNOUNCEMENT: banner unavailable", flush=True)
+        return
+
+    caption = ("🔥 خصومات إيجار ألعاب PlayStation متوفرة هسه في SA STORE!\n"
+               "شوف الألعاب المشمولة وأسعارها من الزر أدناه.\n"
+               "أيام التحميل ما تنحسب من مدة الإيجار.")
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎮 شوف الخصومات", callback_data="rent:sale:0")]])
+    with coupon_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        enabled = rental_sale_enabled(c)
+        if not any(has_rental_sale(i, enabled) for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS):
+            return
+        new_run = c.execute("INSERT OR IGNORE INTO rental_announcement_runs VALUES(?)", (RENTAL_SALE_CAMPAIGN,)).rowcount
+        if new_run:
+            c.execute("INSERT INTO rental_announcement_recipients SELECT ?,uid,'pending' FROM bot_audience WHERE uid>0", (RENTAL_SALE_CAMPAIGN,))
+
+    while datetime.now(timezone.utc) < RENTAL_ANNOUNCEMENT_END:
+        with coupon_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not rental_sale_enabled(c):
+                break
+            row = c.execute("SELECT uid FROM rental_announcement_recipients WHERE campaign=? AND state='pending' ORDER BY uid LIMIT 1", (RENTAL_SALE_CAMPAIGN,)).fetchone()
+            if not row:
+                break
+            uid = row[0]
+            # Record the attempt before Telegram is contacted. After a crash or
+            # ambiguous transport failure, never risk sending the same ad again.
+            c.execute("UPDATE rental_announcement_recipients SET state='sending' WHERE campaign=? AND uid=?", (RENTAL_SALE_CAMPAIGN, uid))
+
+        result = "uncertain"
+        for retry in range(3):
+            if datetime.now(timezone.utc) >= RENTAL_ANNOUNCEMENT_END:
+                result = "pending"
+                break
+            try:
+                await application.bot.send_photo(chat_id=uid, photo=banner, caption=caption, reply_markup=markup)
+                result = "sent"
+                break
+            except RetryAfter as error:
+                delay = error.retry_after
+                delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+                if retry == 2 or datetime.now(timezone.utc) + timedelta(seconds=delay+1) >= RENTAL_ANNOUNCEMENT_END:
+                    result = "rate_limited"
+                    break
+                await asyncio.sleep(max(1, delay+1))
+                with coupon_db() as c:
+                    if not rental_sale_enabled(c):
+                        result = "pending"
+                        break
+            except (BadRequest, Forbidden):
+                result = "failed"
+                break
+            except Exception:
+                break
+        with coupon_db() as c:
+            c.execute("UPDATE rental_announcement_recipients SET state=? WHERE campaign=? AND uid=?", (result, RENTAL_SALE_CAMPAIGN, uid))
+        await asyncio.sleep(.15)
+
+    with coupon_db() as c:
+        counts = dict(c.execute("SELECT state,COUNT(*) FROM rental_announcement_recipients WHERE campaign=? GROUP BY state", (RENTAL_SALE_CAMPAIGN,)))
+    print("SA STORE RENTAL ANNOUNCEMENT: " + ", ".join(f"{key}={counts.get(key,0)}" for key in ("sent","failed","rate_limited","pending","uncertain","sending")), flush=True)
+
+
 def coupon_discount(price, kind, value):
     return min(price, price*value//100 if kind=='percent' else value)
 
@@ -3934,7 +4064,7 @@ async def coupon_handler(query, context):
             ]); return
         rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price-coupon_discount(price,kind,value):,} دينار',
                   f'cp:request:{code}:{i}:{o}') for o, slot, days, price in options]
-        await show(RENTALS[i][0]+'\nاختار مدة الإيجار والسعر بعد الخصم',rows+[b('رجوع',f'cp:games:{code}:{i//10}')]); return
+        await show(RENTALS[i][0]+'\nاختار مدة الإيجار والسعر بعد خصم الكوبون. الكوبون ما ينضاف فوق تخفيضات الإيجار.',rows+[b('شوف سعر العرض بدون كوبون',f'rent:game:{i}'),b('رجوع',f'cp:games:{code}:{i//10}')]); return
     if action=='request':
         o=int(p[4]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
@@ -3972,7 +4102,7 @@ async def loyalty_handler(query, context):
         rows=[b(f'طلب #{rid} — {owner}',f'lo:review:{rid}') for rid,owner in orders[:10]]
         if page: rows.append(b('السابق',f'lo:admin:{page-1}'))
         if len(orders)>10: rows.append(b('التالي',f'lo:admin:{page+1}'))
-        await show('طلبات الإيجار المدفوعة بالسعر الكامل — أكد بعد استلام الدفع فقط',rows+[b('رجوع','rent:list:0')]); return
+        await show('طلبات الإيجار — أكد بعد استلام المبلغ الظاهر في الطلب فقط',rows+[b('رجوع','rent:list:0')]); return
     if action in ('review','approve','reject'):
         rid=int(p[2]); reward=None
         display = await fetch_legacy_rental_order_name("lo", rid, context.bot) if action == 'approve' else None
@@ -4013,14 +4143,23 @@ async def loyalty_handler(query, context):
                     b('🔄 تحديث الحالة', f'lo:options:{i}'),
                     b('🔔 صفحة اللعبة وتنبيه التوفر', f'rent:game:{i}'),
                 ]); return
-            rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price:,} دينار',
-                      f'lo:request:{i}:{o}') for o, slot, days, price in options]
+            with coupon_db() as c:
+                enabled = rental_sale_enabled(c)
+            rows = []
+            for o, slot, days, _ in options:
+                _, _, original, current = rental_offer_price(i, o, enabled)
+                rows.append(b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {rental_price_label(original, current)}',
+                              f'lo:request:{i}:{o}:{days}:{current}'))
             await show(RENTALS[i][0]+'\nاختار مدة الإيجار',rows+[b('رجوع',f'rent:game:{i}')]); return
         o=int(p[3]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
-        slot,days,price=coupon_price(i,o)
         with coupon_db() as c:
             c.execute('BEGIN IMMEDIATE')
+            slot,days,_,price=rental_offer_price(i,o,rental_sale_enabled(c))
+            if p[4:] != [str(days), str(price)] or days <= 0 or price <= 0:
+                c.rollback()
+                await show('حدّث خيارات الإيجار حتى تشوف السعر والمدة الحالية.',[b('عرض السعر الحالي',f'lo:options:{i}'),b('رجوع',f'rent:game:{i}')])
+                return
             state=c.execute('SELECT state FROM rentals WHERE game=? AND slot=?',(i,slot)).fetchone()
             if not state or state[0]!='free': await query.answer('غير متوفر',show_alert=True); return
             old=c.execute("SELECT id FROM loyalty_orders WHERE uid=? AND game=? AND option=? AND status='pending'",(uid,i,o)).fetchone()
@@ -4300,7 +4439,7 @@ async def rental_extra_loop(application):
 async def rental_handler(query, data, context):
     admin = bool(ADMIN_CHAT_ID and str(query.from_user.id)==str(ADMIN_CHAT_ID))
     parts=data.split(':'); action=parts[1]
-    if action in ('admin','manage','set','confirm','customer','clearcustomer','stats','backup','delivered','days') and not admin:
+    if action in ('admin','manage','set','confirm','customer','clearcustomer','stats','backup','delivered','days','campaign','saleon','saleoff') and not admin:
         await query.answer('غير مصرح',show_alert=True); return
     def b(t,d): return [[InlineKeyboardButton(t,callback_data=d)]]
     if action=='qrselect':
@@ -4321,6 +4460,30 @@ async def rental_handler(query, data, context):
         with sqlite3.connect(DB_FILE) as c:
             rows=c.execute("SELECT game,COUNT(*) n FROM (SELECT game FROM loyalty_orders WHERE status='approved' UNION ALL SELECT game FROM coupon_requests WHERE status='approved') GROUP BY game ORDER BY n DESC,game LIMIT 20").fetchall()
         await query.answer(); await query.edit_message_text('الألعاب الأكثر طلباً — الطلبات المقبولة عبر البوت\n'+('\n'.join(f'{j+1}. {RENTALS[i][0]} — {n}' for j,(i,n) in enumerate(rows) if 0<=i<len(RENTALS)) or 'لا توجد طلبات بعد'),reply_markup=InlineKeyboardMarkup(b('رجوع','rent:admin:0'))); return
+    with coupon_db() as c:
+        if action in ('saleon','saleoff'):
+            c.execute("INSERT INTO rental_sale_state(campaign,enabled) VALUES(?,?) ON CONFLICT(campaign) DO UPDATE SET enabled=excluded.enabled", (RENTAL_SALE_CAMPAIGN, int(action=='saleon')))
+            action='campaign'
+        sale_enabled = rental_sale_enabled(c)
+    if action=='campaign':
+        msg = '🔥 خصومات ألعاب الإيجار: ' + ('مفعّلة' if sale_enabled else 'متوقفة')
+        rows = b('إيقاف الخصومات' if sale_enabled else 'تشغيل الخصومات', 'rent:saleoff' if sale_enabled else 'rent:saleon')
+        rows += b('معاينة الخصومات', 'rent:sale:0') + b('رجوع', 'rent:admin:0')
+        await show_rental_order_menu(query, msg, rows)
+        return
+    if action=='sale':
+        ids = [i for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS and has_rental_sale(i, sale_enabled)]
+        page = max(0, min(int(parts[2]), (len(ids)-1)//10))
+        rows = []
+        for i in ids[page*10:page*10+10]:
+            p_available = rental_state(i, 'p').startswith('🟢')
+            s_available = rental_state(i, 's').startswith('🟢')
+            status = '🟢' if p_available and s_available else '🟡' if p_available or s_available else '🔴'
+            rows += b(f'{status} {RENTALS[i][0]}', f'rent:game:{i}')
+        if page: rows += b('السابق',f'rent:sale:{page-1}')
+        if (page+1)*10 < len(ids): rows += b('التالي',f'rent:sale:{page+1}')
+        await show_rental_order_menu(query, '🔥 خصومات ألعاب الإيجار' if ids else 'ماكو خصومات حالياً.', rows + b('رجوع','rent:list:0'))
+        return
     if action in ('list','admin'):
         page=max(0,min(int(parts[2]),(len(RENTALS)-1)//10)); start=page*10
         rows=[]
@@ -4334,6 +4497,8 @@ async def rental_handler(query, data, context):
         if start+10<len(RENTALS): nav.append(InlineKeyboardButton('التالي ➡️',callback_data=f'rent:{action}:{page+1}'))
         if nav: rows.append(nav)
         if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
+        if action=='admin': rows+=b('🔥 إدارة خصومات الإيجار','rent:campaign')
+        if action=='list' and sale_enabled: rows.insert(0, b('🔥 خصومات الإيجار','rent:sale:0')[0])
         if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine')
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
         rows+=b('رجوع','platform:playstation')
@@ -4379,7 +4544,11 @@ async def rental_handler(query, data, context):
             if action=='set':
                 await query.answer(); await query.edit_message_text(f'تأكيد تغيير حالة {name} — {"أساسي" if slot=="p" else "ثانوي"} إلى {dict(free="متوفر",download="جاري التحميل",active=f"تأجير {days} يوم",hold="غير متوفر")[state]}؟',reply_markup=InlineKeyboardMarkup([*b('تأكيد',f'rent:confirm:{i}:{slot}:{state}:{days}'),*b('إلغاء',f'rent:manage:{i}')])) ; return
             rental_set(i,slot,state,days); action='manage'
-        msg=f'🎮 {name}\n{"PS4 | PS5" if platform=="45" else "PS5"}\n\nالأساسي: {rental_state(i,"p")}\n{d1} يوم — {p1:,} ألف دينار\n{d2} يوم — {p2:,} ألف دينار\n\nالثانوي: {rental_state(i,"s")}\n{d3} يوم — {p3:,} ألف دينار\n\n⚠️ أيام التحميل لا تحتسب من مدة الإيجار.'
+        price_lines = []
+        for o in range(3):
+            _, days, original, current = rental_offer_price(i, o, sale_enabled)
+            price_lines.append(f'{days} يوم — {rental_price_label(original, current)}')
+        msg=f'🎮 {name}\n{"PS4 | PS5" if platform=="45" else "PS5"}\n\nالأساسي: {rental_state(i,"p")}\n{price_lines[0]}\n{price_lines[1]}\n\nالثانوي: {rental_state(i,"s")}\n{price_lines[2]}\n\n⚠️ أيام التحميل لا تحتسب من مدة الإيجار.'
         rows=[]
         if action=='manage':
             rows+=b('✏️ تعديل الأسعار والمدد',f'cat:edit:{i}')
@@ -5581,6 +5750,8 @@ async def start_store_runtime(application: Application):
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        application.create_task(send_rental_sale_announcement(application))
 
     application.create_task(
         alert_loop(
