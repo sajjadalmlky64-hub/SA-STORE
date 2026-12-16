@@ -3835,10 +3835,11 @@ def rental_price_label(original, current):
 
 # Time-limited, one-time announcement. Only the existing private bot audience,
 # and only when the live catalog contains at least one enabled sale.
+RENTAL_ANNOUNCEMENT_ID = "december-2026-year-end-poster"
 RENTAL_ANNOUNCEMENT_END = datetime(2026, 12, 16, 21, 0, tzinfo=timezone.utc)
 
 
-async def send_rental_sale_announcement(application):
+async def send_year_end_sale_announcement(application):
     import base64
     from pathlib import Path
     from telegram.error import BadRequest, Forbidden, RetryAfter
@@ -3846,38 +3847,43 @@ async def send_rental_sale_announcement(application):
     if datetime.now(timezone.utc) >= RENTAL_ANNOUNCEMENT_END:
         return
     try:
-        banner = base64.b64decode(Path(__file__).with_name("rental_sale_banner.jpg.b64").read_bytes(), validate=True)
-        if not banner.startswith(b"\xff\xd8\xff"):
-            raise ValueError("Not a JPEG")
+        banner = base64.b64decode(Path(__file__).with_name("rental_year_end.png.b64").read_bytes(), validate=True)
+        if not banner.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Not a PNG")
     except (OSError, ValueError):
-        print("SA STORE RENTAL ANNOUNCEMENT: banner unavailable", flush=True)
+        print("SA STORE YEAR END ANNOUNCEMENT: banner unavailable", flush=True)
         return
 
-    caption = ("🔥 خصومات إيجار ألعاب PlayStation متوفرة هسه في SA STORE!\n"
-               "شوف الألعاب المشمولة وأسعارها من الزر أدناه.\n"
-               "أيام التحميل ما تنحسب من مدة الإيجار.")
+    caption = ("🔥 خصومات نهاية السنة على كل ألعاب الإيجار في SA STORE!\n"
+               "العروض لغاية 23 ديسمبر بتوقيت العراق.\n"
+               "شوف الألعاب والأسعار من الزر أدناه.\n"
+               "أيام التحميل لا تحتسب من مدة الإيجار.")
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎮 شوف الخصومات", callback_data="rent:sale:0")]])
     with coupon_db() as c:
         c.execute("BEGIN IMMEDIATE")
         enabled = rental_sale_enabled(c)
         if not any(has_rental_sale(i, enabled) for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS):
             return
-        new_run = c.execute("INSERT OR IGNORE INTO rental_announcement_runs VALUES(?)", (RENTAL_SALE_CAMPAIGN,)).rowcount
+        new_run = c.execute("INSERT OR IGNORE INTO rental_announcement_runs VALUES(?)", (RENTAL_ANNOUNCEMENT_ID,)).rowcount
         if new_run:
-            c.execute("INSERT INTO rental_announcement_recipients SELECT ?,uid,'pending' FROM bot_audience WHERE uid>0", (RENTAL_SALE_CAMPAIGN,))
+            c.execute(
+                "INSERT INTO rental_announcement_recipients SELECT ?,uid,'pending' "
+                "FROM rental_announcement_recipients WHERE campaign=? AND uid>0",
+                (RENTAL_ANNOUNCEMENT_ID, RENTAL_SALE_CAMPAIGN),
+            )
 
     while datetime.now(timezone.utc) < RENTAL_ANNOUNCEMENT_END:
         with coupon_db() as c:
             c.execute("BEGIN IMMEDIATE")
             if not rental_sale_enabled(c):
                 break
-            row = c.execute("SELECT uid FROM rental_announcement_recipients WHERE campaign=? AND state='pending' ORDER BY uid LIMIT 1", (RENTAL_SALE_CAMPAIGN,)).fetchone()
+            row = c.execute("SELECT uid FROM rental_announcement_recipients WHERE campaign=? AND state='pending' ORDER BY uid LIMIT 1", (RENTAL_ANNOUNCEMENT_ID,)).fetchone()
             if not row:
                 break
             uid = row[0]
             # Record the attempt before Telegram is contacted. After a crash or
             # ambiguous transport failure, never risk sending the same ad again.
-            c.execute("UPDATE rental_announcement_recipients SET state='sending' WHERE campaign=? AND uid=?", (RENTAL_SALE_CAMPAIGN, uid))
+            c.execute("UPDATE rental_announcement_recipients SET state='sending' WHERE campaign=? AND uid=?", (RENTAL_ANNOUNCEMENT_ID, uid))
 
         result = "uncertain"
         for retry in range(3):
@@ -3905,12 +3911,12 @@ async def send_rental_sale_announcement(application):
             except Exception:
                 break
         with coupon_db() as c:
-            c.execute("UPDATE rental_announcement_recipients SET state=? WHERE campaign=? AND uid=?", (result, RENTAL_SALE_CAMPAIGN, uid))
+            c.execute("UPDATE rental_announcement_recipients SET state=? WHERE campaign=? AND uid=?", (result, RENTAL_ANNOUNCEMENT_ID, uid))
         await asyncio.sleep(.15)
 
     with coupon_db() as c:
-        counts = dict(c.execute("SELECT state,COUNT(*) FROM rental_announcement_recipients WHERE campaign=? GROUP BY state", (RENTAL_SALE_CAMPAIGN,)))
-    print("SA STORE RENTAL ANNOUNCEMENT: " + ", ".join(f"{key}={counts.get(key,0)}" for key in ("sent","failed","rate_limited","pending","uncertain","sending")), flush=True)
+        counts = dict(c.execute("SELECT state,COUNT(*) FROM rental_announcement_recipients WHERE campaign=? GROUP BY state", (RENTAL_ANNOUNCEMENT_ID,)))
+    print("SA STORE YEAR END ANNOUNCEMENT: " + ", ".join(f"{key}={counts.get(key,0)}" for key in ("sent","failed","rate_limited","pending","uncertain","sending")), flush=True)
 
 
 def coupon_discount(price, kind, value):
@@ -5777,6 +5783,8 @@ async def start_store_runtime(application: Application):
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        application.create_task(send_year_end_sale_announcement(application))
 
     application.create_task(
         alert_loop(
