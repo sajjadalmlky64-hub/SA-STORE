@@ -3816,6 +3816,10 @@ def rental_offer_price(i, option, enabled):
         deal = offers[option] if offers else None
         if deal and (days, original) == (deal[0], deal[1] * 1000) and 0 < deal[2] * 1000 < original:
             return slot, days, original, deal[2] * 1000
+        if days > 0 and original > 1000:
+            # Apply 30% to other options, then round down to whole thousands.
+            reduced = max(1000, (original * 70 // 100_000) * 1000)
+            return slot, days, original, reduced
     return slot, days, original, original
 
 
@@ -5761,7 +5765,11 @@ async def start_store_runtime(application: Application):
         for game, slot, state in c.execute("SELECT game,slot,state FROM rentals"):
             if 0 <= game < len(RENTALS) and game not in HIDDEN_RENTALS and slot in ("p", "s"):
                 inventory[(game, slot)] = state
+        campaign_enabled = rental_sale_enabled(c)
     available = {game for (game, _), state in inventory.items() if state == "free"}
+    visible = [i for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS]
+    promoted = sum(has_rental_sale(i, campaign_enabled) for i in visible)
+    print(f"SA STORE RENTAL OFFERS: {promoted}/{len(visible)} visible games on sale", flush=True)
     methods = configured_rental_payments()
     present = sum(bool(os.getenv(env)) for _, env in RENTAL_PAYMENT_METHODS.values())
     print(f"SA STORE HEALTH: {len(available)} games available; {len(inventory)} rental status rows; {len(methods)} methods enabled; {present} payment variables loaded", flush=True)
