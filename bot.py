@@ -198,6 +198,8 @@ def init_database():
     cursor.execute("CREATE TABLE IF NOT EXISTS coupons (code TEXT PRIMARY KEY, uid INTEGER NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS coupon_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, uid INTEGER NOT NULL, game INTEGER NOT NULL, option INTEGER NOT NULL, price INTEGER NOT NULL, discount INTEGER NOT NULL, status TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_sale_state (campaign TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_runs (campaign TEXT PRIMARY KEY)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_recipients (campaign TEXT NOT NULL, uid INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(campaign,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_config (method TEXT PRIMARY KEY, destination TEXT NOT NULL)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
@@ -3818,6 +3820,86 @@ def rental_price_label(original, current):
     return f"{current:,} دينار"
 
 
+# Time-limited, one-time announcement. Only the existing private bot audience,
+# and only when the live catalog contains at least one enabled sale.
+RENTAL_ANNOUNCEMENT_END = datetime(2026, 12, 16, 21, 0, tzinfo=timezone.utc)
+
+
+async def send_rental_sale_announcement(application):
+    import base64
+    from pathlib import Path
+    from telegram.error import BadRequest, Forbidden, RetryAfter
+
+    if datetime.now(timezone.utc) >= RENTAL_ANNOUNCEMENT_END:
+        return
+    try:
+        banner = base64.b64decode(Path(__file__).with_name("rental_sale_banner.jpg.b64").read_bytes(), validate=True)
+        if not banner.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Not a JPEG")
+    except (OSError, ValueError):
+        print("SA STORE RENTAL ANNOUNCEMENT: banner unavailable", flush=True)
+        return
+
+    caption = ("🔥 خصومات إيجار ألعاب PlayStation متوفرة هسه في SA STORE!\n"
+               "شوف الألعاب المشمولة وأسعارها من الزر أدناه.\n"
+               "أيام التحميل ما تنحسب من مدة الإيجار.")
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎮 شوف الخصومات", callback_data="rent:sale:0")]])
+    with coupon_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        enabled = rental_sale_enabled(c)
+        if not any(has_rental_sale(i, enabled) for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS):
+            return
+        new_run = c.execute("INSERT OR IGNORE INTO rental_announcement_runs VALUES(?)", (RENTAL_SALE_CAMPAIGN,)).rowcount
+        if new_run:
+            c.execute("INSERT INTO rental_announcement_recipients SELECT ?,uid,'pending' FROM bot_audience WHERE uid>0", (RENTAL_SALE_CAMPAIGN,))
+
+    while datetime.now(timezone.utc) < RENTAL_ANNOUNCEMENT_END:
+        with coupon_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not rental_sale_enabled(c):
+                break
+            row = c.execute("SELECT uid FROM rental_announcement_recipients WHERE campaign=? AND state='pending' ORDER BY uid LIMIT 1", (RENTAL_SALE_CAMPAIGN,)).fetchone()
+            if not row:
+                break
+            uid = row[0]
+            # Record the attempt before Telegram is contacted. After a crash or
+            # ambiguous transport failure, never risk sending the same ad again.
+            c.execute("UPDATE rental_announcement_recipients SET state='sending' WHERE campaign=? AND uid=?", (RENTAL_SALE_CAMPAIGN, uid))
+
+        result = "uncertain"
+        for retry in range(3):
+            if datetime.now(timezone.utc) >= RENTAL_ANNOUNCEMENT_END:
+                result = "pending"
+                break
+            try:
+                await application.bot.send_photo(chat_id=uid, photo=banner, caption=caption, reply_markup=markup)
+                result = "sent"
+                break
+            except RetryAfter as error:
+                delay = error.retry_after
+                delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+                if retry == 2 or datetime.now(timezone.utc) + timedelta(seconds=delay+1) >= RENTAL_ANNOUNCEMENT_END:
+                    result = "rate_limited"
+                    break
+                await asyncio.sleep(max(1, delay+1))
+                with coupon_db() as c:
+                    if not rental_sale_enabled(c):
+                        result = "pending"
+                        break
+            except (BadRequest, Forbidden):
+                result = "failed"
+                break
+            except Exception:
+                break
+        with coupon_db() as c:
+            c.execute("UPDATE rental_announcement_recipients SET state=? WHERE campaign=? AND uid=?", (result, RENTAL_SALE_CAMPAIGN, uid))
+        await asyncio.sleep(.15)
+
+    with coupon_db() as c:
+        counts = dict(c.execute("SELECT state,COUNT(*) FROM rental_announcement_recipients WHERE campaign=? GROUP BY state", (RENTAL_SALE_CAMPAIGN,)))
+    print("SA STORE RENTAL ANNOUNCEMENT: " + ", ".join(f"{key}={counts.get(key,0)}" for key in ("sent","failed","rate_limited","pending","uncertain","sending")), flush=True)
+
+
 def coupon_discount(price, kind, value):
     return min(price, price*value//100 if kind=='percent' else value)
 
@@ -5668,6 +5750,8 @@ async def start_store_runtime(application: Application):
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        application.create_task(send_rental_sale_announcement(application))
 
     application.create_task(
         alert_loop(
