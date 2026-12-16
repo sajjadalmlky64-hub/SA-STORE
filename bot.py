@@ -2860,6 +2860,7 @@ async def start(
         return
 
     await contest_join(update, context)
+    context.user_data.pop("store_help_prompt",None)
     # ابدأ جلسة اختيار منصة جديدة عند كل /start حتى لا تبقى المنصة القديمة عالقة.
     context.user_data.pop("platform", None)
     context.user_data.pop("rental_customer_input", None)
@@ -2871,6 +2872,7 @@ async def start(
         [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
         [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
     ]
+    buttons.append([store_help_button()])
     buttons.append([InlineKeyboardButton("🎁 المسابقات", callback_data="give:show")])
     if ADMIN_CHAT_ID and str(update.effective_user.id) == str(ADMIN_CHAT_ID):
         buttons.append([InlineKeyboardButton("⚙️ إدارة المسابقات", callback_data="give:admin")])
@@ -2968,6 +2970,195 @@ def is_reply_to_rental_prompt(message, prompt_id):
     return bool(reply and reply.message_id == prompt_id)
 
 
+
+# Local customer guide. No external API, payments, or order mutations.
+def store_help_button():
+    return InlineKeyboardButton("❓ دليل البوت", callback_data="help:home")
+
+
+def store_help_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎮 شلون أستأجر؟", callback_data="help:rent"),
+         InlineKeyboardButton("💳 طرق الدفع", callback_data="help:pay")],
+        [InlineKeyboardButton("📸 إثبات التحويل", callback_data="help:proof"),
+         InlineKeyboardButton("🏷️ عروض الإيجار", callback_data="rent:sale:0")],
+        [InlineKeyboardButton("💬 اسأل عن لعبة أو طريقة الاستخدام", callback_data="help:ask")],
+        [InlineKeyboardButton("👤 تواصل ويه الإدارة", url=ORDER_URL)],
+        [InlineKeyboardButton("رجوع", callback_data="platform:choose")],
+    ])
+
+
+def store_help_answer(topic):
+    if topic == "rent":
+        return ("🎮 شلون تستأجر:\n١. افتح «تأجير الألعاب» واختار اللعبة.\n"
+                "٢. اختار الحساب والمدة المتاحة.\n٣. اختار طريقة الدفع ودز سكرين التحويل من زر الطلب.\n"
+                "٤. انتظر قبول الإدارة. أيام التحميل لا تحتسب من مدة الإيجار.",
+                [[InlineKeyboardButton("🎮 افتح قائمة الإيجار", callback_data="rent:list:0")]])
+    if topic == "pay":
+        active = configured_rental_payments()
+        methods = "، ".join(label for label, _ in active.values())
+        msg = ("اختار طريقة الدفع بعد ما تختار اللعبة والمدة. البوت يطلعلك المبلغ ورقم التحويل ويعطيك زر للنسخ. "
+               "استخدم بس الرقم الظاهر داخل طلبك.")
+        return ((f"💳 الطرق المتاحة هسه: {methods}.\n\n" if methods else "💳 ماكو طريقة دفع مفعّلة هسه. تواصل ويه الإدارة.\n\n") + msg,
+                [[InlineKeyboardButton("🎮 افتح قائمة الإيجار", callback_data="rent:list:0")]])
+    if topic == "proof":
+        return ("📸 من داخل طلبك اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات على رسالة البوت. "
+                "الإدارة تراجع الدفع. لا تدز الصورة هنا بالدليل.", [])
+    if topic == "account":
+        return ("إذا سؤالك عن طلبك الحالي أو تسجيل الدخول، تواصل ويه الإدارة من الزر. "
+                "لا تدز كلمة مرور أو رمز تحقق للدليل.", [])
+    if topic == "buy":
+        return ("اختار PlayStation أو Xbox وبعدها دز اسم اللعبة أو رابط المتجر بالرسالة العادية حتى تبحث عن السعر.",
+                [[InlineKeyboardButton("اختار المنصة", callback_data="platform:choose")]])
+    return ("ما لقيت جواب أكيد. جرّب تكتب اسم اللعبة أو تسأل «شلون أستأجر؟»، وتكدر تراسل الإدارة من الزر.", [])
+
+
+def store_help_result_markup(rows):
+    return InlineKeyboardMarkup(rows + [
+        [InlineKeyboardButton("اسأل سؤال ثاني", callback_data="help:ask")],
+        [InlineKeyboardButton("رجوع للدليل", callback_data="help:home"),
+         InlineKeyboardButton("تواصل ويه الإدارة", url=ORDER_URL)],
+    ])
+
+
+async def store_help_callback(query, context, data):
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالخاص",show_alert=True)
+        return
+    topic = data.split(":",1)[1]
+    if topic == "home":
+        await query.answer()
+        body = "❓ دليل SA STORE\nاختار موضوع، أو اكتب سؤالك عن الإيجار وألعاب الكتالوج."
+        if query.message.text is None:
+            await query.message.reply_text(body,reply_markup=store_help_menu())
+        else:
+            try:
+                await query.edit_message_text(body,reply_markup=store_help_menu())
+            except Exception as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+        return
+    if topic == "ask":
+        await query.answer()
+        prompt = await query.message.reply_text(
+            "ردّ على هالرسالة باسم اللعبة أو سؤال، مثل «شلون أدز سكرين التحويل؟» أو «أكو ألعاب أقل من ٥ آلاف؟».\n"
+            "لا تكتب كلمة مرور، رقم تحويل أو بيانات حساب.",
+            reply_markup=ForceReply(selective=True),
+        )
+        context.user_data["store_help_prompt"] = (query.message.chat.id,prompt.message_id,datetime.now(timezone.utc).timestamp())
+        return
+    if topic not in ("rent","pay","proof","account","buy"):
+        await query.answer("خيار غير صالح")
+        return
+    await query.answer()
+    body, rows = store_help_answer(topic)
+    await query.edit_message_text(body,reply_markup=store_help_result_markup(rows))
+
+
+def store_help_normalize(text):
+    import unicodedata
+    text = ''.join(ch for ch in unicodedata.normalize('NFKD',text.casefold()) if not unicodedata.combining(ch))
+    text = text.translate(str.maketrans("أإآٱىةگك٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "اااايهكك01234567890123456789"))
+    return ' '.join(re.findall(r'[\w]+',text))
+
+
+def store_help_catalog(question):
+    q = store_help_normalize(question)
+    aliases = (
+        (r'\b(?:ريزدنت|رزدنت)(?:\s+ايفل)?\b', 'resident evil'),
+        (r'\bسايلنت هيل\b|\bسيلنت هيل\b', 'silent hill'),
+        (r'\bغوست\b|\bكوست\b|\bشبح\b', 'ghost'),
+        (r'\bريانيمل\b|\bري انمل\b', 'reanimal'),
+        (r'\bكود\b', 'call of duty'),
+        (r'\bقراند\b|\bجراند\b|\bgta\b', 'grand theft auto'),
+        (r'\bوولفرين\b|\bولفرين\b', 'wolverine'),
+        (r'\bفورزا\b', 'forza'),
+    )
+    for pattern, replacement in aliases:
+        q = re.sub(pattern,replacement,q)
+    digits = question.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹","01234567890123456789")).replace(",","").replace("٬","")
+    match = re.search(r"([0-9]{1,5})\s*(?:[أا]لف|آلاف|الاف|k\b)", digits,re.I)
+    cash = re.search(r"([0-9]{3,6})\s*دينار", digits)
+    bare = re.search(r"(?:اقل|دون|حدود|حد)\s*(?:من\s*)?([0-9]{4,6})\b", store_help_normalize(digits))
+    budget = int(match[1])*1000 if match else int(cash[1]) if cash else int(bare[1]) if bare else None
+    strict_budget = bool(re.search(r'\b(?:باقل|اقل|دون)\b',q))
+    horror = bool(re.search(r'\b(?:رعب|horror)\b',q))
+    platform = "4" if re.search(r'\bps\s*4\b|\bبلايستيشن\s*4\b',q) else None
+    ignore = set("اكو عندكم عندك شكد كم بيش بكم سعر اسعار ايجار تاجير استاجر لعبة لعبه العاب لعب لل ايش من اقل باقل دون حدود بحدود الف دينار على متاح متوفر موجود اريد اعرض هل اليوم لعبه ps ps4 ps5 playstation بلايستيشن".split())
+    words = [w for w in q.split() if w not in ignore and not w.isdecimal() and len(w)>1]
+    with coupon_db() as c:
+        sale_on = rental_sale_enabled(c)
+        free = {(i,slot) for i,slot in c.execute("SELECT game,slot FROM rentals WHERE state='free'")}
+    found = []
+    for i, row in enumerate(RENTALS):
+        if i in HIDDEN_RENTALS or (platform and platform not in row[1]):
+            continue
+        title = store_help_normalize(row[0])
+        genre_match = title.startswith(("resident evil", "silent hill", "reanimal", "little nightmares", "alan wake"))
+        terms = [w for w in words if w not in ("رعب","horror","الاف","الميزانيه")]
+        match_game = bool(terms) and all(w in title.split() or (len(w)>=4 and w in title) for w in terms)
+        title_numbers = set(re.findall(r'\b[0-9]+\b',title))
+        if match_game and budget is None:
+            requested_version = [v for v in re.findall(r'\b[0-9]+\b',re.sub(r"\bps\s*[45]\b","",q)) if len(v)<=2]
+            if requested_version and not set(requested_version).issubset(title_numbers):
+                continue
+        if horror and not genre_match:
+            continue
+        if not (match_game or (not terms and (budget is not None or horror))):
+            continue
+        options = []
+        for o in range(3):
+            slot,days,_,price = rental_offer_price(i,o,sale_on)
+            if (i,slot) in free and days>0 and price>0 and (budget is None or price < budget or (not strict_budget and price==budget)):
+                options.append((price,days,slot))
+        if options:
+            price,days,slot = min(options)
+            found.append((0,price,i,days,slot))
+        elif match_game and budget is None:
+            found.append((1,0,i,0,None))
+    if not found:
+        return None
+    matches = sorted(found)[:5]
+    lines = ["🎮 من كتالوج الإيجار:"]
+    rows = []
+    for unavailable,price,i,days,slot in matches:
+        name = RENTALS[i][0]
+        detail = 'ماكو خيار متاح هسه' if unavailable else f'{price:,} دينار / {days} يوم ({"أساسي" if slot=="p" else "ثانوي"})'
+        lines.append(f"{name}: {detail}")
+        rows.append([InlineKeyboardButton(name,callback_data=f"rent:game:{i}")])
+    return '\n'.join(lines),rows
+
+
+async def store_help_reply(update,context,text):
+    message = update.message
+    prompt = context.user_data.get("store_help_prompt")
+    if not prompt or update.effective_chat.type!="private" or message.chat.id!=prompt[0] or not is_reply_to_rental_prompt(message,prompt[1]):
+        return False
+    context.user_data.pop("store_help_prompt",None)
+    if datetime.now(timezone.utc).timestamp()-prompt[2]>300:
+        await message.reply_text("انتهى وقت هالسؤال. اضغط «اسأل سؤال ثاني».", reply_markup=store_help_result_markup([]))
+        return True
+    q = store_help_normalize(text[:256])
+    if len(text)>256 or re.search(r"(?:\d[\s\-]*){7,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",text) or re.search(r"كلمه (?:مرور|السر)|رمز تحقق|حسابي|طلبي|password|otp",q):
+        result = store_help_answer("account")
+    elif re.search(r"سكرين|اثبات|ايصال|صوره التحويل|وصل التحويل",q):
+        result = store_help_answer("proof")
+    elif re.search(r"\b(?:ادفع|الدفع|تحويل|زين كاش|كي كارد|رصيد اسيا|fib)\b",q):
+        result = store_help_answer("pay")
+    elif re.search(r"شلون.*(?:اجر|ايجار|استاجر|استخدم)|طريقه (?:الاستخدام|الايجار|التاجير)|كيف.*(?:اجر|استاجر|استخدم)",q) or q in ("ايجار","تاجير"):
+        result = store_help_answer("rent")
+    elif re.search(r"اشتري|شراء|سعر المتجر|رابط المتجر",q):
+        result = store_help_answer("buy")
+    elif re.search(r"خصم|تخفيض|عروض",q):
+        result = ("تگدر تشوف الألعاب المشمولة وأسعارها الحالية بقائمة الخصومات.",
+                  [[InlineKeyboardButton("🏷️ شوف الخصومات",callback_data="rent:sale:0")]])
+    else:
+        result = store_help_catalog(text) or store_help_answer("unknown")
+    body, rows = result
+    await message.reply_text(body, reply_markup=store_help_result_markup(rows))
+    return True
+
+
 async def handle_message(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -3002,6 +3193,9 @@ async def handle_message(
             c.execute('INSERT OR REPLACE INTO rental_customers(game,slot,customer) VALUES(?,?,?)',(i,slot,text))
         context.user_data.pop('rental_customer_input',None)
         await update.message.reply_text('تم حفظ معلومات الزبون: '+text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('رجوع للإدارة',callback_data=f'rent:manage:{i}')]]))
+        return
+
+    if await store_help_reply(update,context,text):
         return
 
     if len(text) < 2:
@@ -4526,7 +4720,7 @@ async def rental_handler(query, data, context):
         if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
         if action=='admin': rows+=b('🔥 إدارة خصومات الإيجار','rent:campaign')
         if action=='list' and sale_enabled: rows.insert(0, b('🔥 خصومات الإيجار','rent:sale:0')[0])
-        if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine')
+        if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine'); rows.append([store_help_button()])
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
         rows+=b('رجوع','platform:playstation')
         msg=f'🎮 {"إدارة التأجير" if action=="admin" else "تأجير ألعاب PlayStation"}\nالصفحة {page+1} من {(len(RENTALS)+9)//10}\n🟢 كلاهما متاح | 🟡 أحدهما متاح | 🔴 غير متاح'
@@ -4614,6 +4808,7 @@ async def button_handler(
         return
 
     data = query.data or ""
+    context.user_data.pop("store_help_prompt",None)
     context.user_data.pop("payment_config_input", None)
     context.user_data.pop("rental_customer_input", None)
     context.user_data.pop("rental_days_input", None)
@@ -4647,6 +4842,10 @@ async def button_handler(
 
     if data.startswith("payproof:"):
         await payment_proof_prompt(query, context, data)
+        return
+
+    if data.startswith("help:"):
+        await store_help_callback(query, context, data)
         return
 
     if data.startswith("rent:"):
@@ -4684,6 +4883,7 @@ async def button_handler(
             buttons = [
                 [InlineKeyboardButton("🛒 اشتراكات PlayStation Plus", callback_data="psplus_menu")],
                 [InlineKeyboardButton("🎮 تأجير الألعاب", callback_data="rent:list:0")],
+                [store_help_button()],
                 [InlineKeyboardButton("🔄 تغيير المنصة", callback_data="platform:choose")],
             ]
         else:
@@ -4694,6 +4894,7 @@ async def button_handler(
             )
             buttons = [
                 [InlineKeyboardButton("🛒 اشتراكات Game Pass", callback_data="gpass_menu")],
+                [store_help_button()],
                 [InlineKeyboardButton("🔄 تغيير المنصة", callback_data="platform:choose")],
             ]
         await query.edit_message_text(
@@ -5783,8 +5984,6 @@ async def start_store_runtime(application: Application):
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
-    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
-        application.create_task(send_year_end_sale_announcement(application))
 
     application.create_task(
         alert_loop(
