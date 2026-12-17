@@ -10,23 +10,19 @@ from pathlib import Path
 from telegram import InputMediaPhoto
 from telegram.error import BadRequest, Forbidden, RetryAfter
 
-CAMPAIGN = "rental-bundle-album-2026-12-17-v1"
-DEADLINE = datetime(2026, 12, 17, 2, 0, tzinfo=timezone.utc)
+CAMPAIGN = "rental-bundle-2-album-2026-12-17-v1"
+DEADLINE = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
 PROJECT = "47fbaf89-7d8c-4fc8-b571-dfda4c0e2796"
 ENVIRONMENT = "21825e79-8246-4425-b62a-2556bbf45310"
-CAPTION = (
-    "🎮 بكج إيجار ألعاب PS4 وPS5 من SA STORE\n"
-    "شهر بـ١٠ آلاف دينار للبكج، أساسي أو ثانوي. بعض الألعاب خاصة بـPS5.\n"
-    "للحجز: @Sijadsa"
-)
+CAPTION = "🎮 بكج إيجار الألعاب ٢ من SA STORE، ٢٥ عنوان على PS4 وPS5. شهر بـ١٠ آلاف دينار، أساسي أو ثانوي. بعض الألعاب خاصة بـPS5. للحجز: @Sijadsa"
 HASHES = (
-    "333376e36db1208c156cac78458bcd6d688c5ed35332558f758401140ff5dfda",
-    "4c7a48dc540c8e94d8ede2dd0926fb772a9df5b2c36338f19482d5103af473ad",
-    "9d6a3f1174047a5e13488214f5d3429fad2ebbf46aca660f4f8974c72c3401f5",
-    "c48489b9f603f6ebaf244f57dd1ce3d79b1d3a181bfbd47b9de848495382c3cc",
-    "4a700a2ebd9eed9a352c66631a73de982a6b4bd1c463b7ad5c8d7c3a35755679",
+    "ac63ca6af2e7ad59d64cdc2e9e47cc5bcf5e9a9d50afdf199cb92c87a40edabf",
+    "2d707808e585010e52ad0f358c93ec1f6499f406dcbf185b06b6c9820c742ad8",
+    "033c3db4278eefed9a69bbf9d3025b60c33fb520bf9e3c8b9055cc4e3750543e",
+    "78dca7370643806daad6a9927e5a5824921662caaa738b88225c0db4554b4930",
+    "53364731eb9742919f71afe5b266c074ee7e71c0fea9b2c6f7780dcdfcc8611b",
 )
-LOG = "SA STORE BUNDLE ANNOUNCEMENT: "
+LOG = "SA STORE BUNDLE 2 ANNOUNCEMENT: "
 
 
 def utcnow():
@@ -37,7 +33,7 @@ def load_album():
     root = Path(__file__).resolve().parent / "campaign_assets"
     album = []
     for i, expected in enumerate(HASHES, 1):
-        data = base64.b64decode((root / f"rental_bundle_{i:02}.jpg.b64").read_bytes(), validate=True)
+        data = base64.b64decode((root / f"rental_bundle2_{i:02}.jpg.b64").read_bytes(), validate=True)
         if not data.startswith(b"\xff\xd8\xff") or hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("Invalid approved campaign asset")
         album.append(data)
