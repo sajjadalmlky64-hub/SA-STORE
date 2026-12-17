@@ -2899,8 +2899,8 @@ async def start(
         buttons.append([InlineKeyboardButton("🧾 سجل الطلبات", callback_data="adminorders")])
         if update.effective_chat.type == "private":
             buttons.extend([
-                [InlineKeyboardButton("⚙️ إدارة طلبات الاشتراكات", callback_data="gpord:admin")],
-                [InlineKeyboardButton("💰 تعديل أسعار الاشتراكات", callback_data="subprice:menu")],
+                [InlineKeyboardButton("⚙️ إدارة طلبات الاشتراكات والبطاقات", callback_data="gpord:admin")],
+                [InlineKeyboardButton("💰 تعديل أسعار الاشتراكات والبطاقات", callback_data="subprice:menu")],
             ])
     await update.message.reply_text(
         "🎮 <b>أهلاً بيك في SA STORE</b>\n"
@@ -4724,7 +4724,13 @@ PS_PLUS_PLANS = {
     "extra": ("بلس اكسترا — Extra", 18, 41, 92),
     "deluxe": ("بلس ديلوكس — Deluxe", 20, 47, 108),
 }
+PS_TURKISH_CARDS = (
+    (250, 9000), (500, 18000), (750, 27000), (1000, 36000),
+    (1500, 53000), (2000, 71000), (3000, 106000), (4000, 140000),
+)
+PS_TURKISH_CARD_PLAN = "بطاقة PlayStation Store — تركي"
 SUBSCRIPTION_CATEGORIES = {
+    "pscards:tr": "بطاقات PlayStation التركية",
     "ultimate": "Game Pass Ultimate", "pc": "Game Pass PC", "core": "Xbox Game Pass Core",
     "psplus:essential": "PlayStation Plus Essential", "psplus:extra": "PlayStation Plus Extra",
     "psplus:deluxe": "PlayStation Plus Deluxe",
@@ -4761,10 +4767,23 @@ def subscription_offers(category=None, conn=None):
             continue
         for duration, thousands in zip(("شهر", "3 أشهر", "12 شهر"), (month, quarter, year)):
             put(key, "UA", f"PlayStation Plus — {title} — أوكراني", duration, thousands * 1000)
+    if category in (None, "pscards:tr"):
+        for amount_try, price_iqd in PS_TURKISH_CARDS:
+            put("pscards:tr", "TR", PS_TURKISH_CARD_PLAN, f"{amount_try:,} ليرة تركية", price_iqd)
     return offers
 
 
+def sale_preparation_text(plan):
+    return "تجهيز بطاقتك ياخذ تقريباً 30 دقيقة." if plan == PS_TURKISH_CARD_PLAN else GAME_PASS_PREP_TIME
+
+
+def sale_order_status(plan, state):
+    return "جاري تجهيز البطاقة" if plan == PS_TURKISH_CARD_PLAN and state == "preparing" else GAME_PASS_ORDER_STATUS[state]
+
+
 def subscription_order_ref(oid, plan):
+    if plan == PS_TURKISH_CARD_PLAN:
+        return f"TR-{oid}"
     return f"PS-{oid}" if plan.startswith("PlayStation Plus") else f"GP-{oid}"
 
 
@@ -4781,11 +4800,11 @@ def subscription_checkout_buttons(offers):
 
 
 def subscription_orders_menu_buttons(query):
-    buttons = [[InlineKeyboardButton("📋 طلباتي — الاشتراكات", callback_data="gpord:mine")]]
+    buttons = [[InlineKeyboardButton("📋 طلباتي — الاشتراكات والبطاقات", callback_data="gpord:mine")]]
     if str(query.from_user.id) == str(ADMIN_CHAT_ID) and query.message.chat.type == "private":
         buttons.extend([
-            [InlineKeyboardButton("⚙️ إدارة طلبات الاشتراكات", callback_data="gpord:admin")],
-            [InlineKeyboardButton("💰 تعديل أسعار الاشتراكات", callback_data="subprice:menu")],
+            [InlineKeyboardButton("⚙️ إدارة طلبات الاشتراكات والبطاقات", callback_data="gpord:admin")],
+            [InlineKeyboardButton("💰 تعديل أسعار الاشتراكات والبطاقات", callback_data="subprice:menu")],
         ])
     return buttons
 
@@ -4801,7 +4820,7 @@ async def subscription_price_callback(query, context):
         context.user_data.pop("subscription_price_confirm", None)
         rows = [[b(title, callback_data=f"subprice:list:{category}")] for category, title in SUBSCRIPTION_CATEGORIES.items()]
         rows.append([b("⬅️ رجوع للإدارة", callback_data="gpord:admin")])
-        await show_rental_order_menu(query, "💰 تعديل أسعار الاشتراكات\nاختار الاشتراك حتى تشوف أسعاره.", rows)
+        await show_rental_order_menu(query, "💰 تعديل أسعار الاشتراكات والبطاقات\nاختار الاشتراك أو البطاقة حتى تشوف الأسعار.", rows)
         return
     if action == "list" and arg in SUBSCRIPTION_CATEGORIES:
         context.user_data.pop("subscription_price_input", None)
@@ -4811,7 +4830,7 @@ async def subscription_price_callback(query, context):
             kind = "تجديد · " if plan.endswith(" — تجديد") else "حساب جديد · " if arg == "pc" else ""
             rows.append([b(f"{kind}{duration} — {amount:,} دينار", callback_data=f"subprice:edit:{identity}")])
         rows.append([b("⬅️ رجوع", callback_data="subprice:menu")])
-        await show_rental_order_menu(query, f"💰 {SUBSCRIPTION_CATEGORIES[arg]}\nاضغط المدة لتعديل سعرها بالدينار العراقي.", rows)
+        await show_rental_order_menu(query, f"💰 {SUBSCRIPTION_CATEGORIES[arg]}\nاضغط على الخيار لتعديل سعره بالدينار العراقي.", rows)
         return
     if action == "edit":
         info = subscription_offers().get(arg)
@@ -4873,7 +4892,7 @@ async def subscription_price_input(update, context):
         raise ApplicationHandlerStop
     context.user_data.pop("subscription_price_input", None)
     if not info or info[3] != expected:
-        await update.message.reply_text("السعر تغيّر. افتح قائمة تعديل أسعار الاشتراكات من جديد.")
+        await update.message.reply_text("السعر تغيّر. افتح قائمة تعديل الأسعار من جديد.")
         raise ApplicationHandlerStop
     from secrets import token_hex
     nonce = token_hex(8)
@@ -4914,11 +4933,13 @@ async def subscription_delivery_callback(query, context):
             return
         context.user_data.pop("subscription_delivery_confirm", None)
         await query.answer()
+        card = order[2] == PS_TURKISH_CARD_PLAN
+        instructions = ("ردّ على هالرسالة بكود البطاقة وتعليمات الاسترداد إذا تحتاج."
+                        if card else "ردّ بنص التسليم: كود الاشتراك، بيانات الحساب الجديد المخصص للزبون، أو تأكيد التجديد.")
         prompt = await query.message.reply_text(
-            f"📦 إرسال الاشتراك لصاحب طلب {subscription_order_ref(oid, order[2])}\n"
+            f"📦 إرسال {'البطاقة' if card else 'الاشتراك'} لصاحب طلب {subscription_order_ref(oid, order[2])}\n"
             f"{subscription_order_name(order[2])} — {order[3]}\n"
-            "ردّ على هالرسالة بنص التسليم فقط: كود الاشتراك، بيانات الحساب الجديد المخصص للزبون، أو تأكيد التجديد. "
-            "لا ترسل كلمة مرور حسابك الشخصي أو رمز تحقق. ما راح ينرسل شي للزبون إلا بعد تأكيدك.",
+            f"{instructions}\nلا ترسل كلمة مرور حسابك الشخصي أو رمز تحقق. ما راح ينرسل شي للزبون إلا بعد تأكيدك.",
             reply_markup=ForceReply(),
         )
         context.user_data["subscription_delivery_input"] = (oid, order[8], prompt.message_id)
@@ -4951,10 +4972,11 @@ async def subscription_delivery_callback(query, context):
         return
     customer_uid, plan, duration = row
     ref = subscription_order_ref(oid, plan)
+    ready_label = "بطاقتك جاهزة" if plan == PS_TURKISH_CARD_PLAN else "اشتراكك جاهز"
     # Never save the delivery message body or include it in logs, confirmations, or the database.
     try:
         await context.bot.send_message(
-            customer_uid, f"📦 اشتراكك جاهز — طلب {ref}\n{subscription_order_name(plan)} — {duration}\n\n{draft.text}",
+            customer_uid, f"📦 {ready_label} — طلب {ref}\n{subscription_order_name(plan)} — {duration}\n\n{draft.text}",
             protect_content=True, disable_web_page_preview=True,
         )
     except (BadRequest, Forbidden):
@@ -4979,7 +5001,7 @@ async def subscription_delivery_callback(query, context):
         await context.bot.delete_message(chat_id=query.message.chat.id, message_id=draft_id)
     except Exception:
         removed = False
-    await show_rental_order_menu(query, f"✅ انرسل الاشتراك لصاحب طلب {ref} وتعلّم «تم التسليم»." +
+    await show_rental_order_menu(query, f"✅ انرسل التسليم لصاحب طلب {ref} وتعلّم «تم التسليم»." +
                                  ("" if removed else "\nتگدر تحذف مسودة بيانات التسليم من محادثتك ويه البوت."), [
         [b("⬅️ رجوع للطلبات", callback_data="gpord:admin")],
     ])
@@ -5030,7 +5052,8 @@ def game_pass_order_rows(order, admin=False):
             ])
         if state == "preparing":
             if not subscription_delivery_state(oid):
-                rows.append([b("📨 أرسل الاشتراك للزبون", callback_data=f"subdeliver:write:{oid}:{revision}")])
+                send_label = "📨 أرسل الكود للزبون" if plan == PS_TURKISH_CARD_PLAN else "📨 أرسل الاشتراك للزبون"
+                rows.append([b(send_label, callback_data=f"subdeliver:write:{oid}:{revision}")])
             rows.extend([
                 [b("💬 راسل الزبون", url=f"tg://user?id={uid}")],
                 [b("📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
@@ -5050,13 +5073,14 @@ def game_pass_order_rows(order, admin=False):
 
 def game_pass_order_details(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
-    text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\nالمدة: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {GAME_PASS_ORDER_STATUS[state]}"
+    variant = "فئة البطاقة" if plan == PS_TURKISH_CARD_PLAN else "المدة"
+    text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\n{variant}: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {sale_order_status(plan, state)}"
     if admin and method:
         text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
     if admin and state == "preparing" and subscription_delivery_state(oid) in ("sending", "uncertain"):
         text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
     if state == "preparing" and not admin:
-        text += "\n" + GAME_PASS_PREP_TIME
+        text += "\n" + sale_preparation_text(plan)
     return text
 
 
@@ -5088,13 +5112,13 @@ async def game_pass_order_menu(query, context):
                     "SELECT id,plan,duration,state FROM game_pass_orders WHERE state IN ('review','preparing') "
                     "ORDER BY CASE state WHEN 'review' THEN 0 ELSE 1 END,id LIMIT 25"
                 ).fetchall()
-                title, route = "📋 طلبات الاشتراكات للمراجعة والتسليم", "review"
+                title, route = "📋 طلبات الاشتراكات والبطاقات للمراجعة والتسليم", "review"
             else:
                 orders = c.execute(
                     "SELECT id,plan,duration,state FROM game_pass_orders WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,)
                 ).fetchall()
-                title, route = "📋 طلباتي — الاشتراكات", "view"
-        rows = [[b(f"{subscription_order_ref(oid, plan)} | {subscription_order_name(plan)} | {duration} | {GAME_PASS_ORDER_STATUS[state]}",
+                title, route = "📋 طلباتي — الاشتراكات والبطاقات", "view"
+        rows = [[b(f"{subscription_order_ref(oid, plan)} | {subscription_order_name(plan)} | {duration} | {sale_order_status(plan, state)}",
                    callback_data=f"gpord:{route}:{oid}")] for oid, plan, duration, state in orders]
         rows.append([b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")])
         await show_rental_order_menu(query, title if orders else title + "\nماكو طلبات حالياً.", rows)
@@ -5108,7 +5132,7 @@ async def game_pass_order_menu(query, context):
             offer = next((entry for entry in subscription_offers(conn=c).values() if entry[0] == parts[2]), None)
             if not offer:
                 c.rollback()
-                await query.answer("هالسعر قديم أو الباقة مو متاحة. افتح قائمة الاشتراكات من جديد.", show_alert=True)
+                await query.answer("هالسعر قديم أو الخيار مو متاح. افتح قائمة الأسعار من جديد.", show_alert=True)
                 return
             _, plan, duration, price, _, _ = offer
             row = c.execute(
@@ -5132,6 +5156,7 @@ async def game_pass_order_menu(query, context):
         await query.answer("الطلب مو متاح", show_alert=True)
         return
     ref = subscription_order_ref(oid, order[2])
+    item_label = "البطاقة" if order[2] == PS_TURKISH_CARD_PLAN else "الاشتراك"
     if action in ("view", "review"):
         await show_rental_order_menu(query, game_pass_order_details(order, action == "review"), game_pass_order_rows(order, action == "review"))
         return
@@ -5143,7 +5168,7 @@ async def game_pass_order_menu(query, context):
         await context.bot.send_photo(uid, order[7], caption=game_pass_order_details(order, True))
         return
     if action == "deliver_check" and len(parts) == 4 and order[5] == "preparing" and parts[3] == str(order[8]):
-        await show_rental_order_menu(query, f"كملت تسليم الاشتراك للزبون بالخاص؟ أكد فقط إذا تم التسليم فعلاً. طلب {ref}.", [
+        await show_rental_order_menu(query, f"كملت تسليم {item_label} للزبون بالخاص؟ أكد فقط إذا تم التسليم فعلاً. طلب {ref}.", [
             [b("✅ نعم، تم التسليم", callback_data=f"gpord:deliver:{oid}:{order[8]}")],
             [b("رجوع", callback_data=f"gpord:review:{oid}")],
         ])
@@ -5157,9 +5182,9 @@ async def game_pass_order_menu(query, context):
         await show_rental_order_menu(query, f"تم إلغاء طلب {ref}.", [[b("طلباتي", callback_data="gpord:mine")]])
         return
     transitions = {
-        "approve": ("review", "preparing", f"✅ تم تأكيد دفعتك لطلب {ref}. {GAME_PASS_PREP_TIME}"),
+        "approve": ("review", "preparing", f"✅ تم تأكيد دفعتك لطلب {ref}. {sale_preparation_text(order[2])}"),
         "reject": ("review", "awaiting_payment", f"نحتاج إثبات دفع أوضح لطلب {ref}. افتح «طلباتي» وأعد إرسال سكرين التحويل. لا تحوّل مرة ثانية."),
-        "deliver": ("preparing", "delivered", f"✅ المتجر أكد تسليم طلب الاشتراك {ref}. إذا ما وصلك بالخاص، تواصل ويه الإدارة."),
+        "deliver": ("preparing", "delivered", f"✅ المتجر أكد تسليم طلب {item_label} {ref}. إذا ما وصلك بالخاص، تواصل ويه الإدارة."),
     }
     if action not in transitions or len(parts) != 4 or parts[3] != str(order[8]):
         await query.answer("الزر قديم؛ افتح الطلب من جديد.", show_alert=True)
@@ -5690,17 +5715,16 @@ async def button_handler(
         await query.answer("تم إلغاء اختيار الريجن؛ افتح قسم PlayStation من القائمة مجدداً.", show_alert=True)
         return
     if data == "pscards:tr":
-        prices = (
-            (250, 9000), (500, 18000), (750, 27000), (1000, 36000),
-            (1500, 53000), (2000, 71000), (3000, 106000), (4000, 140000),
-        )
+        offers = subscription_offers("pscards:tr")
         lines = ["🇹🇷 <b>أسعار بطاقات PlayStation التركية</b>", ""]
-        lines.extend(f"▫️ {amount:,} ليرة تركية — {price:,} دينار عراقي" for amount, price in prices)
+        lines.extend(f"▫️ {amount} — {price:,} دينار عراقي" for _, _, amount, price, _, _ in offers.values())
+        lines += ["", "اختار فئة البطاقة حتى تطلبها من البوت:"]
         await query.answer()
         await query.edit_message_text(
             "\n".join(lines), parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🛒 اطلب الآن", url=ORDER_URL)],
+                *subscription_checkout_buttons(offers),
+                *subscription_orders_menu_buttons(query),
                 [InlineKeyboardButton("⬅️ رجوع إلى PlayStation", callback_data="platform:playstation")],
             ]),
         )
