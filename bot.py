@@ -202,6 +202,14 @@ def init_database():
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_runs (campaign TEXT PRIMARY KEY)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_announcement_recipients (campaign TEXT NOT NULL, uid INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(campaign,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_config (method TEXT PRIMARY KEY, destination TEXT NOT NULL)")
+    cursor.execute("""CREATE TABLE IF NOT EXISTS game_pass_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, plan TEXT NOT NULL,
+        duration TEXT NOT NULL, price INTEGER NOT NULL CHECK(price > 0),
+        state TEXT NOT NULL CHECK(state IN ('awaiting_payment','review','preparing','delivered','cancelled')),
+        method TEXT, proof TEXT, revision INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    cursor.execute("CREATE INDEX IF NOT EXISTS game_pass_orders_customer ON game_pass_orders(uid,id)")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     connection.commit()
@@ -4682,6 +4690,216 @@ def chosen_payment_method(kind, order_id, uid):
     return row[0] if row and row[0] in RENTAL_PAYMENT_METHODS else None
 
 
+GAME_PASS_ORDER_STATUS = {
+    "awaiting_payment": "بانتظار التحويل", "review": "إثبات الدفع قيد المراجعة",
+    "preparing": "جاري تجهيز الحساب", "delivered": "تم التسليم", "cancelled": "ملغى",
+}
+GAME_PASS_PREP_TIME = "تجهيز حسابك ياخذ تقريباً 30 دقيقة."
+
+
+def game_pass_new_account_offers():
+    from hashlib import sha256
+    product = GAME_PASS_PRODUCTS["ultimate"]
+    title, prices = product["sections"][0]
+    offers = {}
+    for duration, raw_price in prices:
+        amount = int(raw_price.split()[0].replace(",", ""))
+        key = sha256(f"{title}|{duration}|{amount}".encode()).hexdigest()[:16]
+        offers[key] = ("Game Pass Ultimate", duration, amount)
+    return offers
+
+
+def game_pass_order_rows(order, admin=False):
+    oid, uid, plan, duration, amount, state, method, proof, revision = order
+    b = InlineKeyboardButton
+    rows = []
+    if admin:
+        if state == "review":
+            rows.extend([
+                [b("📸 عرض إثبات الدفع", callback_data=f"gpord:proof:{oid}")],
+                [b("✅ تأكيد الدفع", callback_data=f"gpord:approve:{oid}:{revision}"),
+                 b("↩️ اطلب إثبات من جديد", callback_data=f"gpord:reject:{oid}:{revision}")],
+            ])
+        if state == "preparing":
+            rows.extend([
+                [b("💬 راسل الزبون", url=f"tg://user?id={uid}")],
+                [b("📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
+            ])
+        rows.append([b("⬅️ رجوع للطلبات", callback_data="gpord:admin")])
+    else:
+        if state == "awaiting_payment":
+            rows.extend(payment_checkout_options("gp", oid)[1])
+            if not method and not proof:
+                rows.append([b("إلغاء الطلب", callback_data=f"gpord:cancel:{oid}")])
+        if state in ("preparing", "delivered"):
+            from urllib.parse import quote
+            rows.append([b("💬 تواصل مع الإدارة للاستلام", url=ORDER_URL + "?text=" + quote(f"السلام عليكم، بخصوص طلب GP-{oid}"))])
+        rows.append([b("⬅️ طلباتي", callback_data="gpord:mine")])
+    return rows
+
+
+def game_pass_order_details(order, admin=False):
+    oid, uid, plan, duration, amount, state, method, proof, revision = order
+    text = f"🎮 طلب GP-{oid}\n{plan} — حساب جديد\nالمدة: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {GAME_PASS_ORDER_STATUS[state]}"
+    if admin and method:
+        text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
+    if state == "preparing" and not admin:
+        text += "\n" + GAME_PASS_PREP_TIME
+    return text
+
+
+def game_pass_order_get(oid, uid=None):
+    with sqlite3.connect(DB_FILE) as c:
+        return c.execute(
+            "SELECT id,uid,plan,duration,price,state,method,proof,revision FROM game_pass_orders "
+            "WHERE id=? AND (? IS NULL OR uid=?)", (oid, uid, uid)
+        ).fetchone()
+
+
+async def game_pass_order_menu(query, context):
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالمحادثة الخاصة.", show_alert=True)
+        return
+    uid = query.from_user.id
+    admin = bool(ADMIN_CHAT_ID and str(uid) == str(ADMIN_CHAT_ID))
+    parts = query.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    admin_actions = {"admin", "review", "proof", "approve", "reject", "deliver_check", "deliver"}
+    if action in admin_actions and not admin:
+        await query.answer("غير مصرح", show_alert=True)
+        return
+    b = InlineKeyboardButton
+    if action in ("mine", "admin") and len(parts) == 2:
+        with sqlite3.connect(DB_FILE) as c:
+            if action == "admin":
+                orders = c.execute(
+                    "SELECT id,duration,state FROM game_pass_orders WHERE state IN ('review','preparing') "
+                    "ORDER BY CASE state WHEN 'review' THEN 0 ELSE 1 END,id LIMIT 25"
+                ).fetchall()
+                title, route = "📋 طلبات Game Pass للمراجعة والتسليم", "review"
+            else:
+                orders = c.execute(
+                    "SELECT id,duration,state FROM game_pass_orders WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,)
+                ).fetchall()
+                title, route = "📋 طلباتي — Game Pass", "view"
+        rows = [[b(f"GP-{oid} | {duration} | {GAME_PASS_ORDER_STATUS[state]}", callback_data=f"gpord:{route}:{oid}")]
+                for oid, duration, state in orders]
+        rows.append([b("⬅️ رجوع للاشتراكات", callback_data="gpass_menu")])
+        await show_rental_order_menu(query, title if orders else title + "\nماكو طلبات حالياً.", rows)
+        return
+    if action == "buy" and len(parts) == 3:
+        offer = game_pass_new_account_offers().get(parts[2])
+        if not offer or not ADMIN_CHAT_ID or not configured_rental_payments():
+            await query.answer("الباقة أو الدفع مو متاح هسه. افتح قائمة Ultimate من جديد.", show_alert=True)
+            return
+        plan, duration, price = offer
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT id FROM game_pass_orders WHERE uid=? AND plan=? AND duration=? AND "
+                "(state IN ('review','preparing') OR (state='awaiting_payment' AND (price=? OR method IS NOT NULL))) "
+                "ORDER BY id DESC LIMIT 1", (uid, plan, duration, price)
+            ).fetchone()
+            oid = row[0] if row else c.execute(
+                "INSERT INTO game_pass_orders(uid,plan,duration,price,state) VALUES(?,?,?,?,'awaiting_payment')",
+                (uid, plan, duration, price)
+            ).lastrowid
+        order = game_pass_order_get(oid, uid)
+        await show_rental_order_menu(query, game_pass_order_details(order), game_pass_order_rows(order))
+        return
+    if len(parts) not in (3, 4) or not re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):
+        await query.answer("الطلب غير صالح", show_alert=True)
+        return
+    oid = int(parts[2])
+    order = game_pass_order_get(oid, None if action in admin_actions else uid)
+    if not order:
+        await query.answer("الطلب مو متاح", show_alert=True)
+        return
+    if action in ("view", "review"):
+        await show_rental_order_menu(query, game_pass_order_details(order, action == "review"), game_pass_order_rows(order, action == "review"))
+        return
+    if action == "proof":
+        if order[5] != "review" or not order[7]:
+            await query.answer("لا يوجد إثبات جديد لهذا الطلب.", show_alert=True)
+            return
+        await query.answer()
+        await context.bot.send_photo(uid, order[7], caption=game_pass_order_details(order, True))
+        return
+    if action == "deliver_check" and len(parts) == 4 and order[5] == "preparing" and parts[3] == str(order[8]):
+        await show_rental_order_menu(query, f"سلّمت الحساب للزبون بالخاص؟ أكد فقط إذا سلّمته فعلاً. طلب GP-{oid}.", [
+            [b("✅ نعم، سلّمت الحساب", callback_data=f"gpord:deliver:{oid}:{order[8]}")],
+            [b("رجوع", callback_data=f"gpord:review:{oid}")],
+        ])
+        return
+    if action == "cancel":
+        with sqlite3.connect(DB_FILE) as c:
+            ok = c.execute("UPDATE game_pass_orders SET state='cancelled' WHERE id=? AND uid=? AND state='awaiting_payment' AND method IS NULL AND proof IS NULL", (oid, uid)).rowcount
+        if not ok:
+            await query.answer("إذا اخترت طريقة الدفع، تواصل مع الإدارة للإلغاء.", show_alert=True)
+            return
+        await show_rental_order_menu(query, f"تم إلغاء طلب GP-{oid}.", [[b("طلباتي", callback_data="gpord:mine")]])
+        return
+    transitions = {
+        "approve": ("review", "preparing", f"✅ تم تأكيد دفعتك لطلب GP-{oid}. {GAME_PASS_PREP_TIME}"),
+        "reject": ("review", "awaiting_payment", f"نحتاج إثبات دفع أوضح لطلب GP-{oid}. افتح «طلباتي» وأعد إرسال سكرين التحويل. لا تحوّل مرة ثانية."),
+        "deliver": ("preparing", "delivered", f"✅ المتجر أكد تسليم حساب طلب GP-{oid}. إذا ما وصلك الحساب بالخاص، تواصل ويه الإدارة."),
+    }
+    if action not in transitions or len(parts) != 4 or parts[3] != str(order[8]):
+        await query.answer("الزر قديم؛ افتح الطلب من جديد.", show_alert=True)
+        return
+    old_state, state, notice = transitions[action]
+    with sqlite3.connect(DB_FILE) as c:
+        ok = c.execute(
+            "UPDATE game_pass_orders SET state=?, proof=NULL WHERE id=? AND state=? AND revision=?",
+            (state, oid, old_state, order[8])
+        ).rowcount
+    if not ok:
+        await query.answer("حالة الطلب تغيّرت؛ افتحه من القائمة.", show_alert=True)
+        return
+    customer = game_pass_order_get(oid)
+    try:
+        await context.bot.send_message(customer[1], notice, reply_markup=InlineKeyboardMarkup(
+            [[b("📋 تفاصيل طلبي", callback_data=f"gpord:view:{oid}")]] +
+            ([[b("💬 تواصل مع الإدارة", url=ORDER_URL)]] if action == "approve" else [])
+        ))
+        extra = ""
+    except Exception as e:
+        print("GAME PASS CUSTOMER NOTIFICATION:", type(e).__name__, flush=True)
+        extra = "\nتحدّث الطلب، لكن تعذّر تنبيه الزبون بالبوت. تواصل وياه بالخاص."
+    await show_rental_order_menu(query, game_pass_order_details(customer, True) + extra, game_pass_order_rows(customer, True))
+
+
+async def game_pass_payment_proof(update, context, oid):
+    uid = update.effective_user.id
+    photo = update.message.photo[-1].file_id
+    method = chosen_payment_method("gp", oid, uid)
+    with sqlite3.connect(DB_FILE) as c:
+        changed = c.execute(
+            "UPDATE game_pass_orders SET state='review',method=?,proof=?,revision=revision+1 "
+            "WHERE id=? AND uid=? AND state='awaiting_payment' AND method=?",
+            (method, photo, oid, uid, method)
+        ).rowcount if method else 0
+    if not changed:
+        context.user_data.pop("payment_proof_input", None)
+        await update.message.reply_text("الطلب مو بانتظار إثبات بهذه الطريقة. افتح «طلباتي» للتأكد.")
+        return True
+    context.user_data.pop("payment_proof_input", None)
+    order = game_pass_order_get(oid, uid)
+    try:
+        await context.bot.send_photo(
+            ADMIN_CHAT_ID, photo, caption=game_pass_order_details(order, True),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مراجعة الطلب", callback_data=f"gpord:review:{oid}")]]),
+        )
+        response = f"وصل إثبات طلب GP-{oid} للإدارة. انتظر مراجعة الدفع."
+    except Exception as e:
+        print("GAME PASS PROOF NOTIFICATION:", type(e).__name__, flush=True)
+        response = f"انحفظ إثبات طلب GP-{oid} بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب."
+    await update.message.reply_text(response, reply_markup=InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📋 تفاصيل طلبي", callback_data=f"gpord:view:{oid}")]]
+    ))
+    return True
+
+
 async def payment_method_callback(query, context, data):
     parts = data.split(":")
     if len(parts) != 4:
@@ -4700,15 +4918,24 @@ async def payment_method_callback(query, context, data):
         return
     label, number = method
     with sqlite3.connect(DB_FILE) as c:
-        c.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?) ON CONFLICT(kind,order_id,uid) DO UPDATE SET method=excluded.method", (kind, order_id, uid, key))
+        active = kind != "gp" or c.execute(
+            "UPDATE game_pass_orders SET method=? WHERE id=? AND uid=? AND state='awaiting_payment'",
+            (key, order_id, uid)
+        ).rowcount
+        if active:
+            c.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?) ON CONFLICT(kind,order_id,uid) DO UPDATE SET method=excluded.method", (kind, order_id, uid, key))
+    if not active:
+        await query.answer("الطلب مو بانتظار التحويل.", show_alert=True)
+        return
     context.user_data.pop("payment_proof_input", None)
     await query.answer()
     rows = []
     if CopyTextButton is not None:
         rows.append([InlineKeyboardButton("📋 نسخ رقم التحويل", copy_text=CopyTextButton(number))])
     rows.append([InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")])
+    order_ref = f"GP-{order_id}" if kind == "gp" else f"#{order_id}"
     await query.message.reply_text(
-        f"💳 {html.escape(label)} | طلب #{order_id}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"💳 {html.escape(label)} | طلب {order_ref}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "بعد ما تحوّل، اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(rows),
@@ -4716,6 +4943,9 @@ async def payment_method_callback(query, context, data):
 
 
 def pending_payment_order(kind, order_id, uid):
+    if kind == "gp":
+        order = game_pass_order_get(order_id, uid)
+        return (order[2], order[4]) if order and order[5] == "awaiting_payment" else None
     if kind not in ('cp', 'lo'):
         return None
     sql = (
@@ -4754,7 +4984,8 @@ async def payment_proof_prompt(query, context, data):
     await query.answer()
     label = RENTAL_PAYMENT_METHODS[key][0] if key else None
     suffix = f" عبر {label}" if label else ""
-    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب #{order_id}{suffix}. الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
+    order_ref = f"GP-{order_id}" if kind == "gp" else f"#{order_id}"
+    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب {order_ref}{suffix}. الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
     context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id, label)
 
 
@@ -4769,6 +5000,8 @@ async def submit_payment_proof(update, context):
         context.user_data.pop('payment_proof_input', None)
         await update.message.reply_text('هذا الطلب لم يعد بانتظار الدفع.')
         return True
+    if kind == "gp":
+        return await game_pass_payment_proof(update, context, order_id)
     game, amount = order
     label = 'كوبون' if kind == 'cp' else 'إيجار'
     try:
@@ -5214,12 +5447,19 @@ async def button_handler(
     # =====================================================
     # متجر اشتراكات Game Pass
     # =====================================================
+    if data.startswith("gpord:"):
+        await game_pass_order_menu(query, context)
+        return
+
     if data == "gpass_menu":
         buttons = [
             [InlineKeyboardButton("🎮 Game Pass Ultimate XBOX", callback_data="gpass:ultimate")],
             [InlineKeyboardButton("💻 Game Pass PC", callback_data="gpass:pc")],
             [InlineKeyboardButton("🎮 Game Pass Core XBOX", callback_data="gpass:core")],
+            [InlineKeyboardButton("📋 طلباتي — Game Pass", callback_data="gpord:mine")],
         ]
+        if str(query.from_user.id) == str(ADMIN_CHAT_ID) and query.message.chat.type == "private":
+            buttons.append([InlineKeyboardButton("⚙️ إدارة طلبات Game Pass", callback_data="gpord:admin")])
         await query.answer()
         await query.edit_message_text(
             "🛒 <b>اشتراكات Game Pass</b>\n\nاختار الاشتراك اللي تريده:",
@@ -5239,10 +5479,15 @@ async def button_handler(
             for duration, price in prices:
                 lines.append(f"▫️ {duration} — {price}")
             lines.append("")
-        buttons = [
-            [InlineKeyboardButton("🛒 اطلب الآن", url=ORDER_URL)],
-            [InlineKeyboardButton("⬅️ رجوع للاشتراكات", callback_data="gpass_menu")],
-        ]
+        if key == "ultimate":
+            lines.append("اختار المدة المطلوبة حتى تطلب الحساب من البوت:")
+            buttons = [
+                [InlineKeyboardButton(f"🛒 {duration} — {amount:,} دينار", callback_data=f"gpord:buy:{offer}")]
+                for offer, (_, duration, amount) in game_pass_new_account_offers().items()
+            ]
+        else:
+            buttons = [[InlineKeyboardButton("🛒 اطلب الآن", url=ORDER_URL)]]
+        buttons.append([InlineKeyboardButton("⬅️ رجوع للاشتراكات", callback_data="gpass_menu")])
         await query.answer()
         await query.edit_message_text(
             "\n".join(lines).strip(), parse_mode="HTML",
