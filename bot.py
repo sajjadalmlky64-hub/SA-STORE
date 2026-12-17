@@ -5082,10 +5082,10 @@ async def button_handler(
         if platform == "playstation":
             message = (
                 "🎮 <b>SA STORE — PlayStation</b>\n\n"
-                "🇹🇷 الأسعار من متجر PlayStation التركي.\n"
-                "أرسل اسم اللعبة أو رابطها من المتجر للبحث 🔍"
+                "اختار الخدمة اللي تريدها:"
             )
             buttons = [
+                [InlineKeyboardButton("🔎 أسعار الألعاب", callback_data="psprice:search")],
                 [InlineKeyboardButton("🛒 اشتراكات PlayStation Plus", callback_data="psplus_menu")],
                 [InlineKeyboardButton("🇹🇷 أسعار البطاقات التركية", callback_data="pscards:tr")],
                 [InlineKeyboardButton("🎮 تأجير الألعاب", callback_data="rent:list:0")],
@@ -5111,6 +5111,20 @@ async def button_handler(
     # =====================================================
     # نتائج PlayStation
     # =====================================================
+    if data == "psprice:search":
+        context.user_data["platform"] = "playstation"
+        await query.answer()
+        await query.edit_message_text(
+            "🔎 <b>أسعار ألعاب PlayStation</b>\n\n"
+            "اكتب اسم اللعبة أو أرسل رابطها من PlayStation Store هنا.\n"
+            "🇹🇷 الأسعار من الستور التركي.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ رجوع إلى PlayStation", callback_data="platform:playstation")],
+            ]),
+        )
+        return
+
     if data.startswith(("psregion:", "psregionpick:")):
         await query.answer("تم إلغاء اختيار الريجن؛ افتح قسم PlayStation من القائمة مجدداً.", show_alert=True)
         return
