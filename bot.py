@@ -10,6 +10,7 @@ import requests
 
 from datetime import datetime, timezone, timedelta
 from collections import Counter
+from telegram.error import BadRequest, Forbidden
 
 from telegram import (
     Update,
@@ -211,6 +212,11 @@ def init_database():
     )""")
     cursor.execute("CREATE INDEX IF NOT EXISTS game_pass_orders_customer ON game_pass_orders(uid,id)")
     cursor.execute("CREATE TABLE IF NOT EXISTS subscription_prices (offer TEXT PRIMARY KEY, price INTEGER NOT NULL CHECK(price > 0))")
+    cursor.execute("""CREATE TABLE IF NOT EXISTS subscription_deliveries (
+        order_id INTEGER PRIMARY KEY,
+        state TEXT NOT NULL CHECK(state IN ('sending','uncertain','sent')),
+        started_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+    )""")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     connection.commit()
@@ -2870,6 +2876,8 @@ async def start(
         return
 
     await contest_join(update, context)
+    context.user_data.pop("subscription_delivery_input", None)
+    context.user_data.pop("subscription_delivery_confirm", None)
     context.user_data.pop("store_help_prompt",None)
     context.user_data.pop("subscription_price_input", None)
     context.user_data.pop("subscription_price_confirm", None)
@@ -4671,6 +4679,7 @@ async def payment_admin_callback(query, context, data):
 
 
 async def store_admin_text_inputs(update, context):
+    await subscription_delivery_input(update, context)
     await subscription_price_input(update, context)
     await payment_admin_input(update, context)
 
@@ -4880,6 +4889,134 @@ async def subscription_price_input(update, context):
     raise ApplicationHandlerStop
 
 
+def subscription_delivery_state(oid):
+    with sqlite3.connect(DB_FILE) as c:
+        row = c.execute("SELECT state FROM subscription_deliveries WHERE order_id=?", (oid,)).fetchone()
+        return row[0] if row else None
+
+
+async def subscription_delivery_callback(query, context):
+    if (query.message.chat.type != "private" or not ADMIN_CHAT_ID or
+            str(query.from_user.id) != str(ADMIN_CHAT_ID)):
+        await query.answer("غير مصرح", show_alert=True)
+        return
+    action, _, value = query.data.removeprefix("subdeliver:").partition(":")
+    b = InlineKeyboardButton
+    if action == "write":
+        raw_id, _, rev = value.partition(":")
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", raw_id):
+            await query.answer("الطلب غير صالح.", show_alert=True)
+            return
+        oid = int(raw_id)
+        order = game_pass_order_get(oid)
+        if not order or order[5] != "preparing" or rev != str(order[8]) or subscription_delivery_state(oid):
+            await query.answer("ما تگدر ترسل لهذا الطلب هسه. افتح تفاصيله من جديد.", show_alert=True)
+            return
+        context.user_data.pop("subscription_delivery_confirm", None)
+        await query.answer()
+        prompt = await query.message.reply_text(
+            f"📦 إرسال الاشتراك لصاحب طلب {subscription_order_ref(oid, order[2])}\n"
+            f"{subscription_order_name(order[2])} — {order[3]}\n"
+            "ردّ على هالرسالة بنص التسليم فقط: كود الاشتراك، بيانات الحساب الجديد المخصص للزبون، أو تأكيد التجديد. "
+            "لا ترسل كلمة مرور حسابك الشخصي أو رمز تحقق. ما راح ينرسل شي للزبون إلا بعد تأكيدك.",
+            reply_markup=ForceReply(),
+        )
+        context.user_data["subscription_delivery_input"] = (oid, order[8], prompt.message_id)
+        return
+    pending = context.user_data.get("subscription_delivery_confirm")
+    if action != "send" or not pending or value != pending[0]:
+        await query.answer("تأكيد الإرسال قديم؛ افتح الطلب من جديد.", show_alert=True)
+        return
+    _, oid, revision, draft_id, checksum = pending
+    from hashlib import sha256
+    draft = query.message.reply_to_message
+    if (not draft or draft.message_id != draft_id or not draft.from_user or
+            draft.from_user.id != query.from_user.id or not draft.text or len(draft.text) > 1500 or
+            sha256(draft.text.encode()).hexdigest() != checksum):
+        context.user_data.pop("subscription_delivery_confirm", None)
+        await query.answer("نص التسليم غير متاح. افتح الطلب واكتبه من جديد.", show_alert=True)
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            "SELECT uid,plan,duration FROM game_pass_orders WHERE id=? AND state='preparing' AND revision=?",
+            (oid, revision),
+        ).fetchone()
+        claimed = bool(row and c.execute(
+            "INSERT OR IGNORE INTO subscription_deliveries(order_id,state) VALUES (?,'sending')", (oid,)
+        ).rowcount)
+    context.user_data.pop("subscription_delivery_confirm", None)
+    if not claimed:
+        await query.answer("الطلب منتهي أو جاي ينرسل؛ افتح تفاصيله من جديد.", show_alert=True)
+        return
+    customer_uid, plan, duration = row
+    ref = subscription_order_ref(oid, plan)
+    # Never save the delivery message body or include it in logs, confirmations, or the database.
+    try:
+        await context.bot.send_message(
+            customer_uid, f"📦 اشتراكك جاهز — طلب {ref}\n{subscription_order_name(plan)} — {duration}\n\n{draft.text}",
+            protect_content=True, disable_web_page_preview=True,
+        )
+    except (BadRequest, Forbidden):
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("DELETE FROM subscription_deliveries WHERE order_id=? AND state='sending'", (oid,))
+        await show_rental_order_menu(query, "ما انرسلت الرسالة؛ تأكد إن الزبون ما حاجب البوت، أو سلّمه بالخاص.", [
+            [b("رجوع للطلب", callback_data=f"gpord:review:{oid}")],
+        ])
+        return
+    except Exception:
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("UPDATE subscription_deliveries SET state='uncertain' WHERE order_id=? AND state='sending'", (oid,))
+        await show_rental_order_menu(query, "ما تأكدنا إذا وصلت رسالة التسليم. لا تعيد الإرسال؛ راجع ويه الزبون بالخاص قبل تأكيد التسليم.", [
+            [b("رجوع للطلب", callback_data=f"gpord:review:{oid}")],
+        ])
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("UPDATE subscription_deliveries SET state='sent' WHERE order_id=? AND state='sending'", (oid,))
+        c.execute("UPDATE game_pass_orders SET state='delivered',proof=NULL WHERE id=? AND revision=? AND state='preparing'", (oid, revision))
+    removed = True
+    try:
+        await context.bot.delete_message(chat_id=query.message.chat.id, message_id=draft_id)
+    except Exception:
+        removed = False
+    await show_rental_order_menu(query, f"✅ انرسل الاشتراك لصاحب طلب {ref} وتعلّم «تم التسليم»." +
+                                 ("" if removed else "\nتگدر تحذف مسودة بيانات التسليم من محادثتك ويه البوت."), [
+        [b("⬅️ رجوع للطلبات", callback_data="gpord:admin")],
+    ])
+
+
+async def subscription_delivery_input(update, context):
+    pending = context.user_data.get("subscription_delivery_input")
+    if (not pending or update.effective_chat.type != "private" or not ADMIN_CHAT_ID or
+            str(update.effective_user.id) != str(ADMIN_CHAT_ID) or
+            not is_reply_to_rental_prompt(update.message, pending[2])):
+        return
+    if not update.message.text.strip() or len(update.message.text) > 1500:
+        await update.message.reply_text("أرسل نص التسليم برسالة وحدة لا تتجاوز 1500 حرف.")
+        raise ApplicationHandlerStop
+    oid, revision, _ = pending
+    order = game_pass_order_get(oid)
+    context.user_data.pop("subscription_delivery_input", None)
+    if not order or order[5] != "preparing" or order[8] != revision or subscription_delivery_state(oid):
+        await update.message.reply_text("الطلب مو بانتظار التسليم. افتح تفاصيله من جديد.")
+        raise ApplicationHandlerStop
+    from secrets import token_hex
+    nonce = token_hex(8)
+    from hashlib import sha256
+    checksum = sha256(update.message.text.encode()).hexdigest()
+    context.user_data["subscription_delivery_confirm"] = (nonce, oid, revision, update.message.message_id, checksum)
+    await update.message.reply_text(
+        f"أرسل الرسالة اللي فوق لصاحب طلب {subscription_order_ref(oid, order[2])}؟\n"
+        f"{subscription_order_name(order[2])} — {order[3]}",
+        reply_to_message_id=update.message.message_id,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ أرسل للزبون", callback_data=f"subdeliver:send:{nonce}")],
+            [InlineKeyboardButton("إلغاء", callback_data=f"gpord:review:{oid}")],
+        ]),
+    )
+    raise ApplicationHandlerStop
+
+
 def game_pass_order_rows(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
     b = InlineKeyboardButton
@@ -4892,6 +5029,8 @@ def game_pass_order_rows(order, admin=False):
                  b("↩️ اطلب إثبات من جديد", callback_data=f"gpord:reject:{oid}:{revision}")],
             ])
         if state == "preparing":
+            if not subscription_delivery_state(oid):
+                rows.append([b("📨 أرسل الاشتراك للزبون", callback_data=f"subdeliver:write:{oid}:{revision}")])
             rows.extend([
                 [b("💬 راسل الزبون", url=f"tg://user?id={uid}")],
                 [b("📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
@@ -4914,6 +5053,8 @@ def game_pass_order_details(order, admin=False):
     text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\nالمدة: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {GAME_PASS_ORDER_STATUS[state]}"
     if admin and method:
         text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
+    if admin and state == "preparing" and subscription_delivery_state(oid) in ("sending", "uncertain"):
+        text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
     if state == "preparing" and not admin:
         text += "\n" + GAME_PASS_PREP_TIME
     return text
@@ -5026,7 +5167,9 @@ async def game_pass_order_menu(query, context):
     old_state, state, notice = transitions[action]
     with sqlite3.connect(DB_FILE) as c:
         ok = c.execute(
-            "UPDATE game_pass_orders SET state=?, proof=NULL WHERE id=? AND state=? AND revision=?",
+            "UPDATE game_pass_orders SET state=?, proof=NULL WHERE id=? AND state=? AND revision=? "
+            "AND NOT EXISTS (SELECT 1 FROM subscription_deliveries d WHERE d.order_id=game_pass_orders.id "
+            "AND d.state='sending' AND d.started_at > CAST(strftime('%s','now') AS INTEGER)-600)",
             (state, oid, old_state, order[8])
         ).rowcount
     if not ok:
@@ -5424,6 +5567,9 @@ async def button_handler(
         return
 
     data = query.data or ""
+    if not data.startswith("subdeliver:"):
+        context.user_data.pop("subscription_delivery_input", None)
+        context.user_data.pop("subscription_delivery_confirm", None)
     if not data.startswith("subprice:"):
         context.user_data.pop("subscription_price_input", None)
         context.user_data.pop("subscription_price_confirm", None)
@@ -5625,6 +5771,10 @@ async def button_handler(
     # =====================================================
     # متجر اشتراكات Game Pass
     # =====================================================
+    if data.startswith("subdeliver:"):
+        await subscription_delivery_callback(query, context)
+        return
+
     if data.startswith("subprice:"):
         await subscription_price_callback(query, context)
         return
