@@ -5155,6 +5155,22 @@ def supplier_forward_receipt_note(oid):
     }[row[0]]
 
 
+def manual_supplier_order_text(order):
+    oid, _, plan, duration, _, state, _, _, _ = order
+    if state != "preparing" or plan == PS_TURKISH_CARD_PLAN:
+        return None
+    with sqlite3.connect(DB_FILE) as c:
+        allowed = any(
+            category != "pscards:tr" and (plan, duration) == (catalog_plan, catalog_duration)
+            for _, catalog_plan, catalog_duration, _, category, _ in subscription_offers(conn=c).values()
+        )
+    if not allowed:
+        return None
+    return (f"📦 طلب تجهيز SA STORE | {subscription_order_ref(oid, plan)}\n"
+            f"{subscription_order_name(plan)}\nالمدة: {duration}\n"
+            "دفعة الزبون مؤكدة من سجاد.")
+
+
 def game_pass_order_rows(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
     b = InlineKeyboardButton
@@ -5170,6 +5186,9 @@ def game_pass_order_rows(order, admin=False):
                  b("↩️ اطلب إثبات من جديد", callback_data=f"gpord:reject:{oid}:{revision}")],
             ])
         if state == "preparing":
+            supplier_text = manual_supplier_order_text(order)
+            if supplier_text and CopyTextButton is not None and len(supplier_text) <= 256:
+                rows.append([b("📋 نسخ نص الطلب", copy_text=CopyTextButton(supplier_text))])
             if not subscription_delivery_state(oid):
                 send_label = "📨 أرسل الكود للزبون" if plan == PS_TURKISH_CARD_PLAN else "📨 أرسل الاشتراك للزبون"
                 rows.append([b(send_label, callback_data=f"subdeliver:write:{oid}:{revision}")])
@@ -5203,6 +5222,9 @@ def game_pass_order_details(order, admin=False):
         text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
     if admin:
         text += supplier_forward_receipt_note(oid)
+        supplier_text = manual_supplier_order_text(order)
+        if supplier_text and (CopyTextButton is None or len(supplier_text) > 256):
+            text += "\n\nنص الطلب للنسخ:\n" + supplier_text
     if state == "preparing" and not admin:
         text += "\n" + sale_preparation_text(plan)
     return text
