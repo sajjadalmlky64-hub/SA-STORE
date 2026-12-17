@@ -3905,8 +3905,43 @@ RENTAL_BUNDLE_GAMES = [
 ]
 
 
+RENTAL_BUNDLE_2_NAME = "بكج إيجار الألعاب ٢"
+RENTAL_BUNDLE_2_ROW = (RENTAL_BUNDLE_2_NAME, "45", 30, 10, 0, 0, 30, 10)
+RENTAL_BUNDLE_2_GAMES = [
+    "Phantom Blade Zero",
+    "Tiny Tina’s Wonderlands: Chaotic Great Edition",
+    "Ace Combat 7: Skies Unknown",
+    "Watch Dogs: Legion",
+    "Ghostrunner",
+    "Deus Ex: Mankind Divided",
+    "Final Fantasy VII Remake",
+    "Prey",
+    "The King of Fighters XIV",
+    "Control Ultimate Edition",
+    "Battlefield 1",
+    "Bloodborne",
+    "Marvel’s Spider-Man: Game of the Year Edition",
+    "Uncharted: Legacy of Thieves Collection",
+    "Ghost of Tsushima",
+    "Yakuza Kiwami 2",
+    "Red Dead Redemption 2",
+    "Elden Ring",
+    "Batman: Arkham Collection",
+    "Assassin’s Creed Syndicate",
+    "Horizon Forbidden West",
+    "Star Wars Jedi: Fallen Order",
+    "Resident Evil 2",
+    "Resident Evil 3",
+    "Death Stranding"
+]
+RENTAL_BUNDLE_TITLES = {
+    RENTAL_BUNDLE_NAME: RENTAL_BUNDLE_GAMES,
+    RENTAL_BUNDLE_2_NAME: RENTAL_BUNDLE_2_GAMES,
+}
+
+
 def rental_is_bundle(i):
-    return 0 <= i < len(RENTALS) and RENTALS[i][0] == RENTAL_BUNDLE_NAME
+    return 0 <= i < len(RENTALS) and RENTALS[i][0] in RENTAL_BUNDLE_TITLES
 
 
 def rental_bundle_pending(c, i, slot):
@@ -3919,28 +3954,27 @@ def rental_bundle_pending(c, i, slot):
     ).fetchone() for table in ('loyalty_orders', 'coupon_requests'))
 
 
-def install_rental_bundle():
+def install_rental_bundle(row=RENTAL_BUNDLE_ROW, key="rental-bundle-listing-2026-12-17", number=1):
     # Append after the persisted catalog to keep every existing game ID stable.
     import json
-    key = "rental-bundle-listing-2026-12-17"
     with sqlite3.connect(DB_FILE, timeout=15) as c:
         c.execute("BEGIN IMMEDIATE")
         c.execute("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY)")
         if c.execute("SELECT 1 FROM store_migrations WHERE name=?", (key,)).fetchone():
             return
-        if any(rental_is_bundle(i) for i in range(len(RENTALS))):
+        if any(item[0] == row[0] for item in RENTALS):
             return
         i = len(RENTALS)
         occupied = c.execute("SELECT 1 FROM rental_catalog WHERE id>=? LIMIT 1", (i,)).fetchone()
         if occupied or any(c.execute(f"SELECT 1 FROM {table} WHERE game=? LIMIT 1", (i,)).fetchone()
                            for table in ('rentals','rental_delivery','rental_customers','loyalty_orders','coupon_requests')):
-            print("SA STORE RENTAL BUNDLE: catalog ID conflict; not added", flush=True)
+            print(f"SA STORE RENTAL BUNDLE {number}: catalog ID conflict; not added", flush=True)
             return
-        c.execute("INSERT INTO rental_catalog VALUES(?,?,0)", (i, json.dumps(RENTAL_BUNDLE_ROW, ensure_ascii=False)))
+        c.execute("INSERT INTO rental_catalog VALUES(?,?,0)", (i, json.dumps(row, ensure_ascii=False)))
         c.executemany("INSERT INTO rentals(game,slot,state,ends) VALUES(?,?,'free',0)", [(i, 'p'), (i, 's')])
         c.execute("INSERT INTO store_migrations VALUES(?)", (key,))
-    RENTALS.append(RENTAL_BUNDLE_ROW)
-    print("SA STORE RENTAL BUNDLE: listing created; PS4/PS5; primary and secondary; 30 days; 10000 IQD", flush=True)
+    RENTALS.append(row)
+    print(f"SA STORE RENTAL BUNDLE {number}: listing created; PS4/PS5; primary and secondary; 30 days; 10000 IQD", flush=True)
 
 def catalog_load():
     import json
@@ -3987,7 +4021,7 @@ async def catalog_input(update,context):
             name,platform,values=m.text.split('|'); name=name.strip(); platform=platform.strip()
         else:
             name,platform=RENTALS[i][:2]; values=m.text
-        if name == RENTAL_BUNDLE_NAME:
+        if name in RENTAL_BUNDLE_TITLES:
             raise ValueError('البكج إله سعر ومدة ثابتة.')
         nums=list(map(int,values.split()))
         if len(nums)!=6 or not name or len(name)>100 or platform not in ('5','45') or any(n<=0 or n>10000 for n in nums): raise ValueError()
@@ -4890,7 +4924,9 @@ async def rental_handler(query, data, context):
         name,platform,d1,p1,d2,p2,d3,p3=RENTALS[i]
         if action=='bundle_games':
             if not rental_is_bundle(i): await query.answer('خيار غير صالح',show_alert=True); return
-            await show_rental_order_menu(query, '🎮 ألعاب البكج\nبعض الألعاب خاصة بـPS5.\n\n'+'\n'.join('• '+name for name in RENTAL_BUNDLE_GAMES), b('رجوع',f'rent:game:{i}'))
+            games = RENTAL_BUNDLE_TITLES[name]
+            title = '🎮 ألعاب البكج ٢' if name == RENTAL_BUNDLE_2_NAME else '🎮 ألعاب البكج'
+            await show_rental_order_menu(query, title+'\nبعض الألعاب خاصة بـPS5.\n\n'+'\n'.join('• '+game for game in games), b('رجوع',f'rent:game:{i}'))
             return
         if action=='days':
             slot=parts[3]
@@ -6127,6 +6163,7 @@ async def start_store_runtime(application: Application):
     catalog_load()
     if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
         install_rental_bundle()
+        install_rental_bundle(RENTAL_BUNDLE_2_ROW, 'rental-bundle-2-listing-2026-12-17', 2)
     with sqlite3.connect(DB_FILE) as c:
         c.execute("""INSERT INTO rentals(game,slot,state,ends)
             SELECT game,slot,'hold',0 FROM (SELECT game,slot FROM rental_customers UNION SELECT game,slot FROM rental_delivery) WHERE 1
