@@ -212,6 +212,9 @@ def init_database():
     )""")
     cursor.execute("CREATE INDEX IF NOT EXISTS game_pass_orders_customer ON game_pass_orders(uid,id)")
     cursor.execute("CREATE TABLE IF NOT EXISTS subscription_prices (offer TEXT PRIMARY KEY, price INTEGER NOT NULL CHECK(price > 0))")
+    cursor.execute("""CREATE TABLE IF NOT EXISTS store_asia_payment_quotes (
+        order_id INTEGER PRIMARY KEY, asia_amount INTEGER NOT NULL CHECK(asia_amount > 0)
+    )""")
     cursor.execute("""CREATE TABLE IF NOT EXISTS subscription_deliveries (
         order_id INTEGER PRIMARY KEY,
         state TEXT NOT NULL CHECK(state IN ('sending','uncertain','sent')),
@@ -4631,12 +4634,31 @@ def configured_rental_payments():
     return result
 
 
+def store_asia_amount(base):
+    # Every 1,000 Asia credit returns 900 on conversion; round up to whole thousands.
+    return ((base + 899) // 900) * 1000
+
+
+def store_asia_quote(kind, order_id):
+    if kind != "gp":
+        return None
+    with sqlite3.connect(DB_FILE) as c:
+        row = c.execute("SELECT asia_amount FROM store_asia_payment_quotes WHERE order_id=?", (order_id,)).fetchone()
+        return row[0] if row else None
+
+
+def payment_method_amount(kind, order_id, method, base):
+    return (store_asia_quote(kind, order_id) or base) if method == "asia" else base
+
+
 def payment_checkout_options(kind, order_id):
     options = configured_rental_payments()
     if not options:
         return f"تواصل ويه الإدارة للدفع: {ORDER_URL}", [[InlineKeyboardButton("📸 إرسال إثبات الدفع", callback_data=f"payproof:{kind}:{order_id}")]]
+    asia_total = store_asia_quote(kind, order_id) if "asia" in options else None
     return "💳 اختار طريقة الدفع حتى يطلعلك رقم التحويل:", [
-        [InlineKeyboardButton(label, callback_data=f"paymethod:{kind}:{order_id}:{key}")]
+        [InlineKeyboardButton(f"{label} — {asia_total:,}" if key == "asia" and asia_total else label,
+                              callback_data=f"paymethod:{kind}:{order_id}:{key}")]
         for key, (label, _) in options.items()
     ]
 
@@ -5077,6 +5099,9 @@ def game_pass_order_details(order, admin=False):
     text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\n{variant}: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {sale_order_status(plan, state)}"
     if admin and method:
         text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
+    total = payment_method_amount("gp", oid, method, amount)
+    if total != amount:
+        text += f"\nالمطلوب تحويله برصيد آسيا: {total:,}\nفرق طريقة الدفع: {total - amount:,}"
     if admin and state == "preparing" and subscription_delivery_state(oid) in ("sending", "uncertain"):
         text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
     if state == "preparing" and not admin:
@@ -5140,10 +5165,15 @@ async def game_pass_order_menu(query, context):
                 "(state IN ('review','preparing') OR (state='awaiting_payment' AND (price=? OR method IS NOT NULL))) "
                 "ORDER BY id DESC LIMIT 1", (uid, plan, duration, price)
             ).fetchone()
-            oid = row[0] if row else c.execute(
-                "INSERT INTO game_pass_orders(uid,plan,duration,price,state) VALUES(?,?,?,?,'awaiting_payment')",
-                (uid, plan, duration, price)
-            ).lastrowid
+            if row:
+                oid = row[0]
+            else:
+                oid = c.execute(
+                    "INSERT INTO game_pass_orders(uid,plan,duration,price,state) VALUES(?,?,?,?,'awaiting_payment')",
+                    (uid, plan, duration, price)
+                ).lastrowid
+                c.execute("INSERT INTO store_asia_payment_quotes(order_id,asia_amount) VALUES(?,?)",
+                          (oid, store_asia_amount(price)))
         order = game_pass_order_get(oid, uid)
         await show_rental_order_menu(query, game_pass_order_details(order), game_pass_order_rows(order))
         return
@@ -5279,8 +5309,13 @@ async def payment_method_callback(query, context, data):
         rows.append([InlineKeyboardButton("📋 نسخ رقم التحويل", copy_text=CopyTextButton(number))])
     rows.append([InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")])
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
+    amount = payment_method_amount(kind, order_id, key, order[1])
+    if amount != order[1]:
+        subtotal = f"السعر الأساسي: {order[1]:,} دينار\nفرق طريقة الدفع: {amount - order[1]:,}\nتحوّل: {amount:,} رصيد آسيا"
+    else:
+        subtotal = f"المبلغ المطلوب: {amount:,} دينار"
     await query.message.reply_text(
-        f"💳 {html.escape(label)} | طلب {order_ref}\nالمبلغ المطلوب: {order[1]:,} دينار\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "بعد ما تحوّل، اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(rows),
@@ -5331,7 +5366,9 @@ async def payment_proof_prompt(query, context, data):
     label = RENTAL_PAYMENT_METHODS[key][0] if key else None
     suffix = f" عبر {label}" if label else ""
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
-    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب {order_ref}{suffix}. الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
+    amount = payment_method_amount(kind, order_id, key, order[1])
+    total = f" المبلغ المطلوب: {amount:,} رصيد آسيا." if amount != order[1] else ""
+    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب {order_ref}{suffix}.{total} الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
     context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id, label)
 
 
