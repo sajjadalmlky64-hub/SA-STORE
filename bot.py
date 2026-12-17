@@ -10,7 +10,7 @@ import requests
 
 from datetime import datetime, timezone, timedelta
 from collections import Counter
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 from telegram import (
     Update,
@@ -31,6 +31,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
+    TypeHandler,
     filters
 )
 
@@ -211,6 +212,7 @@ def init_database():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
     cursor.execute("CREATE INDEX IF NOT EXISTS game_pass_orders_customer ON game_pass_orders(uid,id)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS supplier_group_test_state (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), chat_id INTEGER NOT NULL CHECK(chat_id < 0), sent INTEGER NOT NULL CHECK(sent IN (0, 1)))")
     cursor.execute("CREATE TABLE IF NOT EXISTS subscription_prices (offer TEXT PRIMARY KEY, price INTEGER NOT NULL CHECK(price > 0))")
     cursor.execute("""CREATE TABLE IF NOT EXISTS store_asia_payment_quotes (
         order_id INTEGER PRIMARY KEY, asia_amount INTEGER NOT NULL CHECK(asia_amount > 0)
@@ -6855,6 +6857,10 @@ async def start_store_runtime(application: Application):
     present = sum(bool(os.getenv(env)) for _, env in RENTAL_PAYMENT_METHODS.values())
     print(f"SA STORE HEALTH: {len(available)} games available; {len(inventory)} rental status rows; {len(methods)} methods enabled; {present} payment variables loaded", flush=True)
 
+    with sqlite3.connect(DB_FILE) as c:
+        linked = c.execute("SELECT chat_id FROM supplier_group_test_state WHERE singleton=1").fetchone()
+    if linked:
+        application.bot_data["supplier_test_chat"] = linked[0]
     application.bot_data["storage_ready"] = True
     application.create_task(rental_notice_loop(application))
     application.create_task(rental_extra_loop(application))
@@ -6876,6 +6882,51 @@ async def start_store_runtime(application: Application):
 # =========================================================
 # MAIN
 # =========================================================
+
+async def supplier_group_test(update, context):
+    chat, user, message = update.effective_chat, update.effective_user, update.message
+    if not (chat and chat.type in ("group", "supergroup") and chat.id < 0 and
+            not getattr(chat, "username", None) and user and not user.is_bot and
+            ADMIN_CHAT_ID and str(user.id) == str(ADMIN_CHAT_ID) and message and
+            not getattr(message, "sender_chat", None)):
+        raise ApplicationHandlerStop
+    data = context.application.bot_data
+    if not data.get("storage_ready"):
+        raise ApplicationHandlerStop
+    with sqlite3.connect(DB_FILE, timeout=5) as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO supplier_group_test_state (singleton, chat_id, sent) VALUES (1, ?, 0)", (chat.id,)
+        )
+        bound_chat, sent = connection.execute(
+            "SELECT chat_id, sent FROM supplier_group_test_state WHERE singleton=1"
+        ).fetchone()
+    data["supplier_test_chat"] = bound_chat
+    if bound_chat != chat.id or sent:
+        raise ApplicationHandlerStop
+    try:
+        await message.reply_text(
+            "🧪 اختبار ربط SA STORE — لا تنفّذ.\n"
+            "مثال وهمي: TEST-001 | PS Plus Essential | شهر.\n"
+            "هذا مو طلب شراء، وما يحتاج تجهيز أو تحويل."
+        )
+    except TelegramError:
+        print("SA STORE SUPPLIER TEST: Telegram delivery not confirmed", flush=True)
+        raise ApplicationHandlerStop
+    with sqlite3.connect(DB_FILE, timeout=5) as connection:
+        connection.execute(
+            "UPDATE supplier_group_test_state SET sent=1 WHERE singleton=1 AND chat_id=?", (chat.id,)
+        )
+    print("SA STORE SUPPLIER TEST: dummy message delivered", flush=True)
+    raise ApplicationHandlerStop
+
+
+async def isolate_supplier_group(update, context):
+    chat = update.effective_chat
+    if chat and chat.id == context.application.bot_data.get("supplier_test_chat"):
+        if update.callback_query:
+            await update.callback_query.answer()
+        raise ApplicationHandlerStop
+
 
 def main():
 
@@ -6907,6 +6958,8 @@ def main():
         )
     )
 
+    application.add_handler(CommandHandler("supplier_test", supplier_group_test), group=-7)
+    application.add_handler(TypeHandler(Update, isolate_supplier_group), group=-6)
     application.add_handler(MessageHandler(filters.ALL, require_restored_storage), group=-5)
     application.add_handler(CallbackQueryHandler(require_restored_storage), group=-5)
     application.add_handler(MessageHandler(filters.ALL, audience_track), group=-3)
