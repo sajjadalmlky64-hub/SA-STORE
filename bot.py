@@ -5259,6 +5259,69 @@ def game_pass_order_get(oid, uid=None):
         ).fetchone()
 
 
+STORE_ORDER_SECTIONS = (
+    ("review", "📸 إثباتات تنتظر المراجعة"),
+    ("preparing", "📦 جاري التجهيز"),
+    ("awaiting_payment", "💳 بانتظار الدفع"),
+    ("delivered", "✅ تم التسليم"),
+    ("cancelled", "✖️ ملغية"),
+)
+STORE_ORDER_PAGE_SIZE = 8
+
+
+async def show_store_order_list(query, uid, action, parts):
+    admin = action == "admin"
+    title = "📋 إدارة طلبات الاشتراكات والبطاقات" if admin else "📋 طلباتي — الاشتراكات والبطاقات"
+    root = f"gpord:{action}"
+    sections = dict(STORE_ORDER_SECTIONS)
+    state = page = None
+    if len(parts) == 4 and parts[2] in sections and re.fullmatch(r"0|[1-9][0-9]{0,9}", parts[3]):
+        state, page = parts[2], int(parts[3])
+    elif len(parts) != 2:
+        await query.answer("خيار غير صالح.", show_alert=True)
+        return
+    scope, args = ("1=1", ()) if admin else ("uid=?", (uid,))
+    b = InlineKeyboardButton
+    rows = []
+    with sqlite3.connect(DB_FILE) as c:
+        counts = dict(c.execute(f"SELECT state, COUNT(*) FROM game_pass_orders WHERE {scope} GROUP BY state", args))
+        if state is None:
+            rows = [[b(f"{label} ({counts.get(key, 0)})", callback_data=f"{root}:{key}:0")]
+                    for key, label in STORE_ORDER_SECTIONS]
+        else:
+            total = counts.get(state, 0)
+            last = max(0, (total - 1) // STORE_ORDER_PAGE_SIZE)
+            page = min(page, last)
+            direction = "ASC" if admin and state in ("review", "preparing") else "DESC"
+            orders = c.execute(
+                f"SELECT id, plan, duration FROM game_pass_orders WHERE {scope} AND state=? "
+                f"ORDER BY id {direction} LIMIT ? OFFSET ?",
+                (*args, state, STORE_ORDER_PAGE_SIZE, page * STORE_ORDER_PAGE_SIZE),
+            ).fetchall()
+            route = "review" if admin else "view"
+            for oid, plan, duration in orders:
+                ref = subscription_order_ref(oid, plan)
+                name = subscription_order_name(plan)
+                if is_store_card(plan):
+                    name = "بطاقة Xbox" if ref.startswith("XB-") else "بطاقة PlayStation"
+                rows.append([b(f"{ref} · {duration} · {name}", callback_data=f"gpord:{route}:{oid}")])
+            nav = []
+            if page:
+                nav.append(b("⬅️ السابق", callback_data=f"{root}:{state}:{page - 1}"))
+            if page < last:
+                nav.append(b("التالي ➡️", callback_data=f"{root}:{state}:{page + 1}"))
+            if nav:
+                rows.append(nav)
+    if state is None:
+        title += "\nاختار حالة الطلب حتى تشوف التفاصيل."
+        rows.append([b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")])
+    else:
+        title += f"\n{sections[state]} ({total})"
+        title += f"\nصفحة {page + 1} من {last + 1}" if total else "\nماكو طلبات بهالحالة."
+        rows.append([b("⬅️ رجوع لحالات الطلبات", callback_data=root)])
+    await show_rental_order_menu(query, title, rows)
+
+
 async def game_pass_order_menu(query, context):
     if query.message.chat.type != "private":
         await query.answer("افتح البوت بالمحادثة الخاصة.", show_alert=True)
@@ -5272,23 +5335,8 @@ async def game_pass_order_menu(query, context):
         await query.answer("غير مصرح", show_alert=True)
         return
     b = InlineKeyboardButton
-    if action in ("mine", "admin") and len(parts) == 2:
-        with sqlite3.connect(DB_FILE) as c:
-            if action == "admin":
-                orders = c.execute(
-                    "SELECT id,plan,duration,state FROM game_pass_orders WHERE state IN ('review','preparing') "
-                    "ORDER BY CASE state WHEN 'review' THEN 0 ELSE 1 END,id LIMIT 25"
-                ).fetchall()
-                title, route = "📋 طلبات الاشتراكات والبطاقات للمراجعة والتسليم", "review"
-            else:
-                orders = c.execute(
-                    "SELECT id,plan,duration,state FROM game_pass_orders WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,)
-                ).fetchall()
-                title, route = "📋 طلباتي — الاشتراكات والبطاقات", "view"
-        rows = [[b(f"{subscription_order_ref(oid, plan)} | {subscription_order_name(plan)} | {duration} | {sale_order_status(plan, state)}",
-                   callback_data=f"gpord:{route}:{oid}")] for oid, plan, duration, state in orders]
-        rows.append([b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")])
-        await show_rental_order_menu(query, title if orders else title + "\nماكو طلبات حالياً.", rows)
+    if action in ("mine", "admin"):
+        await show_store_order_list(query, uid, action, parts)
         return
     if action == "buy" and len(parts) == 3:
         if not ADMIN_CHAT_ID or not configured_rental_payments():
