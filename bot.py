@@ -4756,7 +4756,16 @@ PS_TURKISH_CARDS = (
 )
 PS_TURKISH_CARD_PLAN = "بطاقة PlayStation Store — تركي"
 XBOX_TURKISH_CARD_PLAN = "بطاقة Xbox Store — تركي"
-XBOX_TURKISH_CARDS = ()
+XBOX_TURKISH_CARDS = (
+    (300, 12000),
+    (500, 18000),
+    (750, 27000),
+    (1000, 36000),
+    (1500, 53000),
+    (2000, 71000),
+    (3000, 106000),
+    (4000, 140000),
+)
 STORE_CARD_CATEGORIES = ("pscards:tr", "xbcards:tr")
 
 
