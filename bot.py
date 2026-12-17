@@ -213,6 +213,8 @@ def init_database():
     )""")
     cursor.execute("CREATE INDEX IF NOT EXISTS game_pass_orders_customer ON game_pass_orders(uid,id)")
     cursor.execute("CREATE TABLE IF NOT EXISTS supplier_group_test_state (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), chat_id INTEGER NOT NULL CHECK(chat_id < 0), sent INTEGER NOT NULL CHECK(sent IN (0, 1)))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS supplier_forward_control (singleton INTEGER PRIMARY KEY CHECK(singleton=1), chat_id INTEGER NOT NULL CHECK(chat_id<0), cutoff_order_id INTEGER NOT NULL CHECK(cutoff_order_id>=0))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS supplier_forward_receipts (order_id INTEGER PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('sending','sent','not_sent','uncertain')))")
     cursor.execute("CREATE TABLE IF NOT EXISTS subscription_prices (offer TEXT PRIMARY KEY, price INTEGER NOT NULL CHECK(price > 0))")
     cursor.execute("""CREATE TABLE IF NOT EXISTS store_asia_payment_quotes (
         order_id INTEGER PRIMARY KEY, asia_amount INTEGER NOT NULL CHECK(asia_amount > 0)
@@ -5063,15 +5065,108 @@ async def subscription_delivery_input(update, context):
     raise ApplicationHandlerStop
 
 
+# Forward only explicitly approved, new catalog subscriptions to the tested group.
+def supplier_order_destination(connection, oid, plan, duration):
+    if os.getenv("SA_SUPPLIER_FORWARD_READY") != "1":
+        return None
+    row = connection.execute(
+        "SELECT t.chat_id FROM supplier_forward_control f JOIN supplier_group_test_state t "
+        "ON t.singleton=f.singleton AND t.chat_id=f.chat_id AND t.sent=1 "
+        "WHERE f.singleton=1 AND f.cutoff_order_id < ?", (oid,)
+    ).fetchone()
+    if not row:
+        return None
+    allowed = any(
+        category != "pscards:tr" and (plan, duration) == (catalog_plan, catalog_duration)
+        for _, catalog_plan, catalog_duration, _, category, _ in subscription_offers(conn=connection).values()
+    )
+    return row[0] if allowed else None
+
+
+def supplier_forward_available(order):
+    if not order[7]:
+        return False
+    with sqlite3.connect(DB_FILE) as c:
+        return supplier_order_destination(c, order[0], order[2], order[3]) is not None
+
+
+async def supplier_forward_control(update, context):
+    chat, user, message = update.effective_chat, update.effective_user, update.message
+    if not (chat and chat.type == "private" and user and not user.is_bot and
+            ADMIN_CHAT_ID and str(user.id) == str(ADMIN_CHAT_ID) and message):
+        return
+    command = message.text.split()[0].split("@")[0].lower()
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("BEGIN IMMEDIATE")
+        if command == "/supplier_forward_off":
+            c.execute("DELETE FROM supplier_forward_control WHERE singleton=1")
+            notice = "توقف الإرسال لليثي. تأكيد الدفع يشتغل مثل قبل."
+        elif command == "/supplier_forward_on":
+            row = c.execute("SELECT chat_id FROM supplier_group_test_state WHERE singleton=1 AND sent=1").fetchone()
+            if os.getenv("SA_SUPPLIER_FORWARD_READY") != "1":
+                notice = "الإرسال الحقيقي بعده مقفول من الإعدادات."
+            elif not row:
+                notice = "ما تفعّل الإرسال: لازم ينجح اختبار كروب المورد أولاً."
+            elif c.execute("SELECT 1 FROM supplier_forward_control WHERE singleton=1").fetchone():
+                notice = "الإرسال لليثي مفعّل أصلًا للطلبات الجديدة فقط."
+            else:
+                c.execute(
+                    "INSERT INTO supplier_forward_control(singleton,chat_id,cutoff_order_id) "
+                    "SELECT 1, ?, COALESCE(MAX(id),0) FROM game_pass_orders", (row[0],)
+                )
+                notice = ("تفعّل الإرسال لليثي للطلبات الجديدة من هسه: بلص وكيم بأس فقط.\n"
+                          "من تراجع التحويل، اضغط «تأكيد الدفع وإرسال لليثي».\n"
+                          "الطلبات الموجودة ما تتغير. للإيقاف: /supplier_forward_off")
+        else:
+            return
+    await message.reply_text(notice)
+
+
+async def send_approved_supplier_order(bot, destination, oid, plan, duration):
+    ref = subscription_order_ref(oid, plan)
+    text = (f"📦 طلب تجهيز SA STORE | {ref}\n"
+            f"{subscription_order_name(plan)}\nالمدة: {duration}\n"
+            "الدفع مؤكد من سجاد.")
+    outcome = "not_sent"
+    try:
+        group = await bot.get_chat(destination)
+        if group.id == destination and group.type in ("group", "supergroup") and not group.username:
+            # From this point a failed API call can be ambiguous. Never retry it automatically.
+            outcome = "uncertain"
+            await bot.send_message(chat_id=destination, text=text)
+            outcome = "sent"
+    except Exception as error:
+        print("SA STORE SUPPLIER FORWARD:", type(error).__name__, flush=True)
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("UPDATE supplier_forward_receipts SET state=? WHERE order_id=? AND state='sending'", (outcome, oid))
+    print("SA STORE SUPPLIER FORWARD RESULT:", outcome, flush=True)
+
+
+def supplier_forward_receipt_note(oid):
+    with sqlite3.connect(DB_FILE) as c:
+        row = c.execute("SELECT state FROM supplier_forward_receipts WHERE order_id=?", (oid,)).fetchone()
+    if not row:
+        return ""
+    return {
+        "sent": "\n✅ طلب التجهيز انرسل لكروب ليثي.",
+        "not_sent": "\n⚠️ طلب التجهيز ما انرسل. راجع كروب ليثي وأرسله يدويًا إذا يلزم.",
+        "uncertain": "\n⚠️ الإرسال مو مؤكد. راجع الكروب قبل ما تعيد الطلب.",
+        "sending": "\n⏳ الإرسال بعده مو مؤكد. راجع الكروب قبل ما تعيد الطلب.",
+    }[row[0]]
+
+
 def game_pass_order_rows(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
     b = InlineKeyboardButton
     rows = []
     if admin:
         if state == "review":
+            supplier = supplier_forward_available(order)
+            approve_label = "✅ تأكيد الدفع وإرسال لليثي" if supplier else "✅ تأكيد الدفع"
+            approve_action = "approve_supplier" if supplier else "approve"
             rows.extend([
                 [b("📸 عرض إثبات الدفع", callback_data=f"gpord:proof:{oid}")],
-                [b("✅ تأكيد الدفع", callback_data=f"gpord:approve:{oid}:{revision}"),
+                [b(approve_label, callback_data=f"gpord:{approve_action}:{oid}:{revision}"),
                  b("↩️ اطلب إثبات من جديد", callback_data=f"gpord:reject:{oid}:{revision}")],
             ])
         if state == "preparing":
@@ -5106,6 +5201,8 @@ def game_pass_order_details(order, admin=False):
         text += f"\nالمطلوب تحويله برصيد آسيا: {total:,}\nفرق طريقة الدفع: {total - amount:,}"
     if admin and state == "preparing" and subscription_delivery_state(oid) in ("sending", "uncertain"):
         text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
+    if admin:
+        text += supplier_forward_receipt_note(oid)
     if state == "preparing" and not admin:
         text += "\n" + sale_preparation_text(plan)
     return text
@@ -5127,7 +5224,7 @@ async def game_pass_order_menu(query, context):
     admin = bool(ADMIN_CHAT_ID and str(uid) == str(ADMIN_CHAT_ID))
     parts = query.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
-    admin_actions = {"admin", "review", "proof", "approve", "reject", "deliver_check", "deliver"}
+    admin_actions = {"admin", "review", "proof", "approve", "approve_supplier", "reject", "deliver_check", "deliver"}
     if action in admin_actions and not admin:
         await query.answer("غير مصرح", show_alert=True)
         return
@@ -5218,21 +5315,41 @@ async def game_pass_order_menu(query, context):
         "reject": ("review", "awaiting_payment", f"نحتاج إثبات دفع أوضح لطلب {ref}. افتح «طلباتي» وأعد إرسال سكرين التحويل. لا تحوّل مرة ثانية."),
         "deliver": ("preparing", "delivered", f"✅ المتجر أكد تسليم طلب {item_label} {ref}. إذا ما وصلك بالخاص، تواصل ويه الإدارة."),
     }
+    supplier_requested = action == "approve_supplier"
+    if supplier_requested:
+        action = "approve"
     if action not in transitions or len(parts) != 4 or parts[3] != str(order[8]):
         await query.answer("الزر قديم؛ افتح الطلب من جديد.", show_alert=True)
         return
     old_state, state, notice = transitions[action]
+    destination = None
     with sqlite3.connect(DB_FILE) as c:
+        if supplier_requested:
+            c.execute("BEGIN IMMEDIATE")
+            if order[5] == "review" and order[7]:
+                destination = supplier_order_destination(c, oid, order[2], order[3])
+            if destination is None:
+                c.rollback()
+                await query.answer("الإرسال لليثي غير متاح لهالطلب؛ افتحه من جديد.", show_alert=True)
+                return
+            if c.execute("SELECT 1 FROM supplier_forward_receipts WHERE order_id=?", (oid,)).fetchone():
+                c.rollback()
+                await query.answer("أكو محاولة إرسال مسجلة، راجع كروب ليثي.", show_alert=True)
+                return
         ok = c.execute(
             "UPDATE game_pass_orders SET state=?, proof=NULL WHERE id=? AND state=? AND revision=? "
             "AND NOT EXISTS (SELECT 1 FROM subscription_deliveries d WHERE d.order_id=game_pass_orders.id "
             "AND d.state='sending' AND d.started_at > CAST(strftime('%s','now') AS INTEGER)-600)",
             (state, oid, old_state, order[8])
         ).rowcount
+        if ok and destination is not None:
+            c.execute("INSERT INTO supplier_forward_receipts(order_id,state) VALUES(?,'sending')", (oid,))
     if not ok:
         await query.answer("حالة الطلب تغيّرت؛ افتحه من القائمة.", show_alert=True)
         return
     customer = game_pass_order_get(oid)
+    if destination is not None:
+        await send_approved_supplier_order(context.bot, destination, oid, customer[2], customer[3])
     try:
         await context.bot.send_message(customer[1], notice, reply_markup=InlineKeyboardMarkup(
             [[b("📋 تفاصيل طلبي", callback_data=f"gpord:view:{oid}")]] +
@@ -6966,6 +7083,7 @@ def main():
     application.add_handler(CallbackQueryHandler(audience_track), group=-3)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, store_admin_text_inputs), group=-4)
     application.add_handler(CommandHandler("payment_methods", payment_admin_command))
+    application.add_handler(CommandHandler(["supplier_forward_on", "supplier_forward_off"], supplier_forward_control))
     application.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, catalog_input), group=-2)
     application.add_handler(CommandHandler("giveaway_create", contest_create))
     application.add_handler(CommandHandler("coupon", coupon_create))
