@@ -3868,6 +3868,80 @@ RENTALS = [
 
 HIDDEN_RENTALS = set()
 
+RENTAL_BUNDLE_NAME = "بكج إيجار الألعاب"
+RENTAL_BUNDLE_ROW = (RENTAL_BUNDLE_NAME, "45", 30, 10, 0, 0, 30, 10)
+RENTAL_BUNDLE_GAMES = [
+    "Assassin’s Creed IV: Black Flag",
+    "Assassin’s Creed Origins",
+    "Assassin’s Creed III Remastered",
+    "Borderlands: Game of the Year Edition",
+    "Assassin’s Creed Odyssey",
+    "Mass Effect: Andromeda",
+    "BioShock Legacy Collection",
+    "Assassin’s Creed Valhalla",
+    "Marvel’s Spider-Man: Miles Morales",
+    "Diablo II: Resurrected",
+    "Prototype Biohazard Bundle",
+    "The Elder Scrolls V: Skyrim Special Edition",
+    "Borderlands 3",
+    "The Witcher 3: Wild Hunt",
+    "Hogwarts Legacy",
+    "Diablo IV: Lord of Hatred",
+    "Horizon Forbidden West",
+    "Assassin’s Creed Mirage",
+    "Baldur’s Gate 3",
+    "Cyberpunk 2077",
+    "Tiny Tina’s Wonderlands",
+    "Fallout 4",
+    "Marvel’s Spider-Man Remastered",
+    "Horizon Zero Dawn Remastered",
+    "Minecraft",
+    "Dragon Age: The Veilguard",
+    "The Elder Scrolls IV: Oblivion Remastered",
+    "Assassin’s Creed Shadows",
+    "Planet Coaster: Console Edition",
+    "Saints Row: The Third Remastered",
+    "Borderlands 4"
+]
+
+
+def rental_is_bundle(i):
+    return 0 <= i < len(RENTALS) and RENTALS[i][0] == RENTAL_BUNDLE_NAME
+
+
+def rental_bundle_pending(c, i, slot):
+    if not rental_is_bundle(i):
+        return False
+    return any(c.execute(
+        f"SELECT 1 FROM {table} WHERE game=? AND status='pending' "
+        "AND CASE WHEN option=2 THEN 's' ELSE 'p' END=? LIMIT 1",
+        (i, slot),
+    ).fetchone() for table in ('loyalty_orders', 'coupon_requests'))
+
+
+def install_rental_bundle():
+    # Append after the persisted catalog to keep every existing game ID stable.
+    import json
+    key = "rental-bundle-listing-2026-12-17"
+    with sqlite3.connect(DB_FILE, timeout=15) as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY)")
+        if c.execute("SELECT 1 FROM store_migrations WHERE name=?", (key,)).fetchone():
+            return
+        if any(rental_is_bundle(i) for i in range(len(RENTALS))):
+            return
+        i = len(RENTALS)
+        occupied = c.execute("SELECT 1 FROM rental_catalog WHERE id>=? LIMIT 1", (i,)).fetchone()
+        if occupied or any(c.execute(f"SELECT 1 FROM {table} WHERE game=? LIMIT 1", (i,)).fetchone()
+                           for table in ('rentals','rental_delivery','rental_customers','loyalty_orders','coupon_requests')):
+            print("SA STORE RENTAL BUNDLE: catalog ID conflict; not added", flush=True)
+            return
+        c.execute("INSERT INTO rental_catalog VALUES(?,?,0)", (i, json.dumps(RENTAL_BUNDLE_ROW, ensure_ascii=False)))
+        c.executemany("INSERT INTO rentals(game,slot,state,ends) VALUES(?,?,'free',0)", [(i, 'p'), (i, 's')])
+        c.execute("INSERT INTO store_migrations VALUES(?)", (key,))
+    RENTALS.append(RENTAL_BUNDLE_ROW)
+    print("SA STORE RENTAL BUNDLE: listing created; PS4/PS5; primary and secondary; 30 days; 10000 IQD", flush=True)
+
 def catalog_load():
     import json
     with sqlite3.connect(DB_FILE) as c:
@@ -3913,6 +3987,8 @@ async def catalog_input(update,context):
             name,platform,values=m.text.split('|'); name=name.strip(); platform=platform.strip()
         else:
             name,platform=RENTALS[i][:2]; values=m.text
+        if name == RENTAL_BUNDLE_NAME:
+            raise ValueError('البكج إله سعر ومدة ثابتة.')
         nums=list(map(int,values.split()))
         if len(nums)!=6 or not name or len(name)>100 or platform not in ('5','45') or any(n<=0 or n>10000 for n in nums): raise ValueError()
         if action=='edit' and nums[::2]!=list(RENTALS[i][2::2]):
@@ -3973,10 +4049,12 @@ async def catalog_callback(query,context):
 def rental_state(i, slot):
     with sqlite3.connect(DB_FILE) as c:
         row = c.execute('SELECT state, ends FROM rentals WHERE game=? AND slot=?',(i,slot)).fetchone()
+        pending = bool(row and row[0]=='free' and rental_bundle_pending(c,i,slot))
+    if pending: return '🟡 بانتظار مراجعة طلب'
     if not row: return '🟡 بانتظار تأكيد التوفر'
     if row[0]=='free': return '🟢 متوفر'
     if row[0] not in ('active','download','hold'): return '🟡 بانتظار تأكيد التوفر'
-    if row[0]=='download': return '🟠 مؤجر — جاري التحميل'
+    if row[0]=='download': return '🟠 مؤجر — بانتظار تسجيل الدخول' if rental_is_bundle(i) else '🟠 مؤجر — جاري التحميل'
     if row[0]=='hold': return '🔴 غير متوفر'
     remaining = math.ceil((row[1]-datetime.now(timezone.utc).timestamp())/3600)
     if remaining<=0: return '🟡 بانتظار تأكيد التوفر'
@@ -4072,7 +4150,7 @@ def rental_sale_enabled(connection):
 
 def rental_offer_price(i, option, enabled):
     slot, days, original = coupon_price(i, option)
-    if enabled:
+    if enabled and not rental_is_bundle(i):
         offers = RENTAL_SALE_PRICES.get(RENTALS[i][0])
         deal = offers[option] if offers else None
         if deal and (days, original) == (deal[0], deal[1] * 1000) and 0 < deal[2] * 1000 < original:
@@ -4349,10 +4427,12 @@ async def coupon_handler(query, context):
         o=int(p[4]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
         slot,days,price=coupon_price(i,o); discount=coupon_discount(price,kind,value)
+        if days <= 0 or price <= 0: await query.answer('خيار غير صالح',show_alert=True); return
         with coupon_db() as c:
             c.execute('BEGIN IMMEDIATE')
             state=c.execute('SELECT state FROM rentals WHERE game=? AND slot=?',(i,slot)).fetchone()
             if not state or state[0]!='free': await query.answer('غير متوفر',show_alert=True); return
+            if rental_bundle_pending(c,i,slot): await query.answer('أكو طلب للبكج قيد المراجعة.',show_alert=True); return
             changed=c.execute("UPDATE coupons SET status='pending' WHERE code=? AND uid=? AND status='available'",(code,uid)).rowcount
             if not changed: await query.answer('الكوبون محجوز أو مستخدم',show_alert=True); return
             rid=c.execute("INSERT INTO coupon_requests(code,uid,game,option,price,discount,status) VALUES(?,?,?,?,?,?,'pending')",(code,uid,i,o,price,discount)).lastrowid
@@ -4430,7 +4510,7 @@ async def loyalty_handler(query, context):
                 _, _, original, current = rental_offer_price(i, o, enabled)
                 rows.append(b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {rental_price_label(original, current)}',
                               f'lo:request:{i}:{o}:{days}:{current}'))
-            msg = RENTALS[i][0]+'\nاختار مدة الإيجار'
+            msg = RENTALS[i][0]+ ('\nاختار أساسي لو ثانوي' if rental_is_bundle(i) else '\nاختار مدة الإيجار')
             if any(rental_offer_price(i, o, enabled)[2] > rental_offer_price(i, o, enabled)[3] for o, _, _, _ in options):
                 msg += '\n' + RENTAL_SALE_END_LABEL
             await show(msg,rows+[b('رجوع',f'rent:game:{i}')]); return
@@ -4447,6 +4527,7 @@ async def loyalty_handler(query, context):
             if not state or state[0]!='free': await query.answer('غير متوفر',show_alert=True); return
             old=c.execute("SELECT id FROM loyalty_orders WHERE uid=? AND game=? AND option=? AND status='pending'",(uid,i,o)).fetchone()
             if old: await query.answer('عندك طلب قيد المراجعة',show_alert=True); return
+            if rental_bundle_pending(c,i,slot): await query.answer('أكو طلب للبكج قيد المراجعة.',show_alert=True); return
             rid=c.execute("INSERT INTO loyalty_orders(uid,game,option,price,status) VALUES(?,?,?,?,'pending')",(uid,i,o,price)).lastrowid
             save_rental_order_customer(c, "lo", rid, query.from_user)
         try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{RENTALS[i][0]}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
@@ -4731,11 +4812,19 @@ async def rental_handler(query, data, context):
     if action=='delivered':
         i,slot,uid=int(parts[2]),parts[3],int(parts[4])
         with sqlite3.connect(DB_FILE) as c:
+            if rental_is_bundle(i):
+                c.execute("BEGIN IMMEDIATE")
+                state=c.execute("SELECT state FROM rentals WHERE game=? AND slot=?",(i,slot)).fetchone()
+                if not state or state[0] != 'download':
+                    await query.answer('الطلب غير فعال',show_alert=True); return
             changed=c.execute("UPDATE rental_delivery SET status='delivered' WHERE game=? AND slot=? AND uid=? AND status='sent'",(i,slot,uid)).rowcount
+            if changed and rental_is_bundle(i):
+                ends = datetime.now(timezone.utc).timestamp() + 30*86400
+                c.execute("UPDATE rentals SET state='active',ends=? WHERE game=? AND slot=? AND state='download'",(ends,i,slot))
         await query.answer('تم التأكيد' if changed else 'الطلب غير فعال')
         if changed:
             await query.edit_message_reply_markup(reply_markup=None)
-            await context.bot.send_message(uid,'تم تسجيل الدخول. حمّل اللعبة وأبلغ الإدارة عند اكتمال التحميل.')
+            await context.bot.send_message(uid,'تم تسجيل الدخول وبدأ إيجار البكج لمدة 30 يوم.' if rental_is_bundle(i) else 'تم تسجيل الدخول. حمّل اللعبة وأبلغ الإدارة عند اكتمال التحميل.')
         return
     if action=='backup':
         await query.answer('جاري إرسال النسخة'); await rental_backup_send(context.bot); return
@@ -4775,7 +4864,10 @@ async def rental_handler(query, data, context):
     if action in ('list','admin'):
         page=max(0,min(int(parts[2]),(len(RENTALS)-1)//10)); start=page*10
         rows=[]
-        for i in range(start,min(start+10,len(RENTALS))):
+        indices = [i for i in range(start,min(start+10,len(RENTALS))) if not rental_is_bundle(i)]
+        if page == 0:
+            indices = [i for i in range(len(RENTALS)) if rental_is_bundle(i)] + indices
+        for i in indices:
             if i in HIDDEN_RENTALS and action=="list": continue
             a=rental_state(i,'p'); s=rental_state(i,'s')
             status = '🟢' if a.startswith('🟢') and s.startswith('🟢') else '🟡' if a.startswith('🟢') or s.startswith('🟢') else '🔴'
@@ -4796,6 +4888,10 @@ async def rental_handler(query, data, context):
         if i in HIDDEN_RENTALS and not admin:
             await query.answer("اللعبة غير متاحة",show_alert=True); return
         name,platform,d1,p1,d2,p2,d3,p3=RENTALS[i]
+        if action=='bundle_games':
+            if not rental_is_bundle(i): await query.answer('خيار غير صالح',show_alert=True); return
+            await show_rental_order_menu(query, '🎮 ألعاب البكج\nبعض الألعاب خاصة بـPS5.\n\n'+'\n'.join('• '+name for name in RENTAL_BUNDLE_GAMES), b('رجوع',f'rent:game:{i}'))
+            return
         if action=='days':
             slot=parts[3]
             if slot not in ('p','s'):
@@ -4836,12 +4932,15 @@ async def rental_handler(query, data, context):
         for o in range(3):
             _, days, original, current = rental_offer_price(i, o, sale_enabled)
             price_lines.append(f'{days} يوم — {rental_price_label(original, current)}')
-        msg=f'🎮 {name}\n{"PS4 | PS5" if platform=="45" else "PS5"}\n\nالأساسي: {rental_state(i,"p")}\n{price_lines[0]}\n{price_lines[1]}\n\nالثانوي: {rental_state(i,"s")}\n{price_lines[2]}\n\n⚠️ أيام التحميل لا تحتسب من مدة الإيجار.'
+        if rental_is_bundle(i):
+            msg=f'🎮 {name}\nPS4 | PS5\nبعض الألعاب خاصة بـPS5.\n\nالأساسي: {rental_state(i,"p")}\n{price_lines[0]}\n\nالثانوي: {rental_state(i,"s")}\n{price_lines[2]}\n\nيبدي الشهر من تأكيد تسجيل الدخول.'
+        else:
+            msg=f'🎮 {name}\n{"PS4 | PS5" if platform=="45" else "PS5"}\n\nالأساسي: {rental_state(i,"p")}\n{price_lines[0]}\n{price_lines[1]}\n\nالثانوي: {rental_state(i,"s")}\n{price_lines[2]}\n\n⚠️ أيام التحميل لا تحتسب من مدة الإيجار.'
         if has_rental_sale(i, sale_enabled):
             msg += '\n\n' + RENTAL_SALE_END_LABEL
         rows=[]
         if action=='manage':
-            rows+=b('✏️ تعديل الأسعار والمدد',f'cat:edit:{i}')
+            if not rental_is_bundle(i): rows+=b('✏️ تعديل الأسعار والمدد',f'cat:edit:{i}')
             rows+=b('إعادة إظهار اللعبة' if i in HIDDEN_RENTALS else 'حذف اللعبة',f'cat:{"restore" if i in HIDDEN_RENTALS else "delete"}:{i}')
             msg += '\n\n👤 الزبون الأساسي: '+rental_customer(i,'p')+'\n👤 الزبون الثانوي: '+rental_customer(i,'s')
             for slot,label,options in [('p','أساسي',(d1,d2)),('s','ثانوي',(d3,))]:
@@ -4849,14 +4948,16 @@ async def rental_handler(query, data, context):
                 rows+=b(f'✏️ {label}: إضافة / تعديل الزبون',f'rent:customer:{i}:{slot}')
                 rows+=b(f'🗑 {label}: حذف الزبون',f'rent:clearcustomer:{i}:{slot}')
                 for state,title in [('free','متوفر'),('hold','غير متوفر')]: rows+=b(f'{label}: {title}',f'rent:set:{i}:{slot}:{state}:0')
-                for days in options: rows+=b(f'{label}: بدء {days} يوم',f'rent:set:{i}:{slot}:active:{days}')
+                for days in options:
+                    if days > 0: rows+=b(f'{label}: بدء {days} يوم',f'rent:set:{i}:{slot}:active:{days}')
         elif any(rental_state(i,s).startswith('🟢') for s in ('p','s')):
             rows+=b('🛒 اطلب التأجير',f'lo:options:{i}')
         if action=='game':
+            if rental_is_bundle(i): rows+=b('🎮 شوف ألعاب البكج',f'rent:bundle_games:{i}')
             for slot,label in [('p','الأساسي'),('s','الثانوي')]:
                 if not rental_state(i,slot).startswith('🟢'): rows+=b(f'🔔 نبهني عند توفر {label}',f'rent:watch:{i}:{slot}')
             rows+=b('🔄 تحديث الحالة',f'rent:game:{i}')
-        rows+=b('رجوع للقائمة',f'rent:{"admin" if action=="manage" else "list"}:{i//10}')
+        rows+=b('رجوع للقائمة',f'rent:{"admin" if action=="manage" else "list"}:{0 if rental_is_bundle(i) else i//10}')
     await query.answer()
     try:
         await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
@@ -6024,6 +6125,8 @@ async def start_store_runtime(application: Application):
     init_database()
     contest_init()
     catalog_load()
+    if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
+        install_rental_bundle()
     with sqlite3.connect(DB_FILE) as c:
         c.execute("""INSERT INTO rentals(game,slot,state,ends)
             SELECT game,slot,'hold',0 FROM (SELECT game,slot FROM rental_customers UNION SELECT game,slot FROM rental_delivery) WHERE 1
