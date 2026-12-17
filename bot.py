@@ -5087,6 +5087,7 @@ async def button_handler(
             )
             buttons = [
                 [InlineKeyboardButton("🛒 اشتراكات PlayStation Plus", callback_data="psplus_menu")],
+                [InlineKeyboardButton("🇹🇷 أسعار البطاقات التركية", callback_data="pscards:tr")],
                 [InlineKeyboardButton("🎮 تأجير الألعاب", callback_data="rent:list:0")],
                 [store_help_button()],
                 [InlineKeyboardButton("🔄 تغيير المنصة", callback_data="platform:choose")],
@@ -5113,6 +5114,23 @@ async def button_handler(
     if data.startswith(("psregion:", "psregionpick:")):
         await query.answer("تم إلغاء اختيار الريجن؛ افتح قسم PlayStation من القائمة مجدداً.", show_alert=True)
         return
+    if data == "pscards:tr":
+        prices = (
+            (250, 9000), (500, 18000), (750, 27000), (1000, 36000),
+            (1500, 53000), (2000, 71000), (3000, 106000), (4000, 140000),
+        )
+        lines = ["🇹🇷 <b>أسعار بطاقات PlayStation التركية</b>", ""]
+        lines.extend(f"▫️ {amount:,} ليرة تركية — {price:,} دينار عراقي" for amount, price in prices)
+        await query.answer()
+        await query.edit_message_text(
+            "\n".join(lines), parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🛒 اطلب الآن", url=ORDER_URL)],
+                [InlineKeyboardButton("⬅️ رجوع إلى PlayStation", callback_data="platform:playstation")],
+            ]),
+        )
+        return
+
     if data == "psplus_menu":
         await query.answer()
         await query.edit_message_text(
