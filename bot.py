@@ -5095,10 +5095,10 @@ async def button_handler(
         else:
             message = (
                 "🟢 <b>SA STORE — Xbox</b>\n\n"
-                "🇹🇷 الأسعار من متجر Xbox التركي.\n"
-                "أرسل اسم اللعبة أو رابطها من المتجر للبحث 🔍"
+                "اختار الخدمة اللي تريدها:"
             )
             buttons = [
+                [InlineKeyboardButton("🔎 أسعار الألعاب", callback_data="xbprice:search")],
                 [InlineKeyboardButton("🛒 اشتراكات Game Pass", callback_data="gpass_menu")],
                 [store_help_button()],
                 [InlineKeyboardButton("🔄 تغيير المنصة", callback_data="platform:choose")],
@@ -5111,16 +5111,17 @@ async def button_handler(
     # =====================================================
     # نتائج PlayStation
     # =====================================================
-    if data == "psprice:search":
-        context.user_data["platform"] = "playstation"
+    if data in ("psprice:search", "xbprice:search"):
+        platform, label = ("playstation", "PlayStation") if data == "psprice:search" else ("xbox", "Xbox")
+        context.user_data["platform"] = platform
         await query.answer()
         await query.edit_message_text(
-            "🔎 <b>أسعار ألعاب PlayStation</b>\n\n"
-            "اكتب اسم اللعبة أو أرسل رابطها من PlayStation Store هنا.\n"
+            f"🔎 <b>أسعار ألعاب {label}</b>\n\n"
+            f"اكتب اسم اللعبة أو أرسل رابطها من {label} Store هنا.\n"
             "🇹🇷 الأسعار من الستور التركي.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ رجوع إلى PlayStation", callback_data="platform:playstation")],
+                [InlineKeyboardButton(f"⬅️ رجوع إلى {label}", callback_data=f"platform:{platform}")],
             ]),
         )
         return
