@@ -190,6 +190,7 @@ def init_database():
         )
     """)
 
+    init_steam_catalog(cursor)
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_watch (game INTEGER, slot TEXT, user INTEGER, PRIMARY KEY(game,slot,user))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_notices (game INTEGER, slot TEXT, ends REAL, kind TEXT, PRIMARY KEY(game,slot,ends,kind))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rentals (game INTEGER, slot TEXT, state TEXT, ends REAL, PRIMARY KEY(game,slot))")
@@ -2875,6 +2876,154 @@ async def contest_callback(update,context):
     await q.edit_message_text(text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('اشترك بالقناة',url=CONTEST_URL)],[InlineKeyboardButton('تحديث الدعوات والتحقق',callback_data='give:show')],back]))
 
 
+def init_steam_catalog(cursor):
+    cursor.execute("""CREATE TABLE IF NOT EXISTS steam_catalog (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK(length(title) BETWEEN 1 AND 72),
+        price INTEGER NOT NULL CHECK(price BETWEEN 1000 AND 10000000 AND price % 1000 = 0),
+        visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN (0,1))
+    )""")
+    cursor.executemany("INSERT OR IGNORE INTO steam_catalog(id,title,price) VALUES(?,?,?)", (
+        (1, "Battlefield 6", 16000), (2, "EA Sports FC 27", 27000),
+        (3, "Squad", 19000), (4, "Rust", 15000),
+        (5, "Battlefield 1 Revolution", 6000), (6, "Battlefield 4 Premium Edition", 6000),
+    ))
+
+
+def steam_nav_button():
+    return InlineKeyboardButton("💻 حسابات ستيم أونلاين", callback_data="steam:list:0")
+
+
+def steam_is_admin(user_id):
+    return bool(ADMIN_CHAT_ID and str(user_id) == str(ADMIN_CHAT_ID))
+
+
+def steam_catalog_screen(page, management, owner):
+    scope = "" if management else " WHERE visible=1"
+    route = "manage" if management else "list"
+    b = InlineKeyboardButton
+    with sqlite3.connect(DB_FILE) as c:
+        count = c.execute("SELECT COUNT(*) FROM steam_catalog" + scope).fetchone()[0]
+        last = max(0, (count - 1) // 8)
+        page = min(last, page)
+        games = c.execute("SELECT id, title, price, visible FROM steam_catalog" + scope +
+                          " ORDER BY id LIMIT 8 OFFSET ?", (8 * page,)).fetchall()
+    buttons = []
+    if management:
+        buttons.append([b("➕ إضافة لعبة", callback_data="steam:add")])
+    for game, title, price, visible in games:
+        mark = ("🟢 " if visible else "⚪ ") if management else ""
+        detail = "adminitem" if management else "view"
+        buttons.append([b(f"{mark}{title} | {price:,} د.ع", callback_data=f"steam:{detail}:{game}:{page}")])
+    nav = []
+    if page:
+        nav.append(b("⬅️ السابق", callback_data=f"steam:{route}:{page - 1}"))
+    if page < last:
+        nav.append(b("التالي ➡️", callback_data=f"steam:{route}:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    if owner and not management:
+        buttons.append([b("⚙️ إدارة ألعاب ستيم", callback_data="steam:manage:0")])
+    buttons.append([b("⬅️ رجوع", callback_data="steam:list:0" if management else "platform:choose")])
+    heading = "⚙️ إدارة ألعاب ستيم" if management else "💻 حسابات ستيم أونلاين"
+    hint = "اختار اللعبة حتى تعدلها." if management else "اختار اللعبة للاستفسار عن التوفر."
+    return f"{heading}\n{hint}\nصفحة {page+1} من {last+1}" if games else f"{heading}\nماكو ألعاب بالقائمة هسه.", buttons
+
+
+async def steam_catalog_callback(query, context, data):
+    context.user_data.pop("steam_catalog_input", None)
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالخاص.", show_alert=True)
+        return
+    parts = data.split(":")
+    action = parts[1]
+    owner = steam_is_admin(query.from_user.id)
+    if action in ("manage", "adminitem", "add", "edit", "hide", "show") and not owner:
+        await query.answer("غير مصرح", show_alert=True)
+        return
+    b = InlineKeyboardButton
+    if action in ("list", "manage") and len(parts) == 3 and re.fullmatch(r"[0-9]{1,6}", parts[2]):
+        text, rows = steam_catalog_screen(int(parts[2]), action == "manage", owner)
+        await show_rental_order_menu(query, text, rows)
+        return
+    game_id = None
+    if action == "add" and len(parts) == 2:
+        page = 0
+    elif (action in ("view", "adminitem", "edit", "hide", "show") and len(parts) == 4 and
+          re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]) and re.fullmatch(r"[0-9]{1,6}", parts[3])):
+        game_id, page = int(parts[2]), int(parts[3])
+        with sqlite3.connect(DB_FILE) as c:
+            game = c.execute("SELECT title,price,visible FROM steam_catalog WHERE id=?", (game_id,)).fetchone()
+        if not game or (action == "view" and not game[2]):
+            await query.answer("اللعبة مو متاحة بالقائمة.", show_alert=True)
+            return
+    else:
+        await query.answer("خيار غير صالح.", show_alert=True)
+        return
+    if action in ("add", "edit"):
+        hint = "رد على هالرسالة بهذا الشكل:\nاسم اللعبة | السعر بالدينار\nمثال: Portal 2 | 6000\nللإلغاء اكتب /start."
+        if action == "edit":
+            hint = f"الحالي: {game[0]} | {game[1]:,}\n\n" + hint
+        await query.answer()
+        prompt = await query.message.reply_text(hint, reply_markup=ForceReply())
+        context.user_data["steam_catalog_input"] = (prompt.message_id, game_id, page)
+        return
+    if action in ("hide", "show"):
+        visible = int(action == "show")
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("UPDATE steam_catalog SET visible=? WHERE id=?", (visible, game_id))
+        text, rows = steam_catalog_screen(page, True, True)
+        await show_rental_order_menu(query, text, rows)
+        return
+    title, price, visible = game
+    text = f"💻 {title}\nالسعر: {price:,} دينار عراقي"
+    if action == "adminitem":
+        text += "\nظاهرة للزبائن" if visible else "\nمخفية عن الزبائن"
+        rows = [[b("✏️ تعديل الاسم والسعر", callback_data=f"steam:edit:{game_id}:{page}")],
+                [b("إخفاء" if visible else "إظهار", callback_data=f"steam:{'hide' if visible else 'show'}:{game_id}:{page}")],
+                [b("⬅️ رجوع", callback_data=f"steam:manage:{page}")]]
+    else:
+        from urllib.parse import quote
+        greeting = quote(f"السلام عليكم، أستفسر عن توفر {title} على Steam.")
+        rows = [[b("💬 استفسر عن التوفر", url=f"{ORDER_URL}?text={greeting}")],
+                [b("⬅️ رجوع", callback_data=f"steam:list:{page}")]]
+    await show_rental_order_menu(query, text, rows)
+
+
+async def steam_catalog_input(update, context):
+    pending = context.user_data.get("steam_catalog_input")
+    if not pending or update.effective_chat.type != "private" or not steam_is_admin(update.effective_user.id):
+        return
+    message = update.effective_message
+    prompt, game_id, page = pending
+    if not is_reply_to_rental_prompt(message, prompt):
+        return
+    name, sep, price_text = (message.text or "").rpartition("|")
+    name = name.strip()
+    amount = price_text.strip().replace(",", "").replace("٬", "")
+    if (not sep or not 1 <= len(name) <= 72 or not name.isprintable() or "|" in name or
+        not re.fullmatch(r"[0-9٠-٩۰-۹]{1,8}", amount) or
+        not 1000 <= int(amount) <= 10000000 or int(amount) % 1000):
+        await message.reply_text("رد على الرسالة الأصلية بصيغة اسم اللعبة | 6000. السعر يكون بالألف، بدون كسور.")
+        raise ApplicationHandlerStop
+    try:
+        with sqlite3.connect(DB_FILE) as c:
+            if game_id is None:
+                game_id = c.execute("INSERT INTO steam_catalog(title,price) VALUES(?,?)", (name, int(amount))).lastrowid
+            else:
+                c.execute("UPDATE steam_catalog SET title=?,price=? WHERE id=?", (name, int(amount), game_id))
+            saved = c.execute("SELECT title,price,visible FROM steam_catalog WHERE id=?", (game_id,)).fetchone()
+    except sqlite3.IntegrityError:
+        await message.reply_text("هالاسم موجود بالقائمة. عدل اللعبة الموجودة أو رد باسم ثاني.")
+        raise ApplicationHandlerStop
+    context.user_data.pop("steam_catalog_input", None)
+    label = f"تم الحفظ: {saved[0]} | {saved[1]:,} دينار" if saved else "اللعبة ما عادت موجودة."
+    await message.reply_text(label, reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚙️ إدارة ألعاب ستيم", callback_data=f"steam:manage:{page}")]
+    ]))
+    raise ApplicationHandlerStop
+
+
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -2883,6 +3032,7 @@ async def start(
         return
 
     await contest_join(update, context)
+    context.user_data.pop("steam_catalog_input", None)
     context.user_data.pop("subscription_delivery_input", None)
     context.user_data.pop("subscription_delivery_confirm", None)
     context.user_data.pop("store_help_prompt",None)
@@ -2899,6 +3049,7 @@ async def start(
         [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
         [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
     ]
+    buttons.append([steam_nav_button()])
     buttons.append([store_help_button()])
     buttons.append([InlineKeyboardButton("🎁 المسابقات", callback_data="give:show")])
     if ADMIN_CHAT_ID and str(update.effective_user.id) == str(ADMIN_CHAT_ID):
@@ -4705,6 +4856,7 @@ async def payment_admin_callback(query, context, data):
 
 
 async def store_admin_text_inputs(update, context):
+    await steam_catalog_input(update, context)
     await subscription_delivery_input(update, context)
     await subscription_price_input(update, context)
     await payment_admin_input(update, context)
@@ -5839,6 +5991,7 @@ async def button_handler(
         return
 
     data = query.data or ""
+    context.user_data.pop("steam_catalog_input", None)
     if not data.startswith("subdeliver:"):
         context.user_data.pop("subscription_delivery_input", None)
         context.user_data.pop("subscription_delivery_confirm", None)
@@ -5852,6 +6005,10 @@ async def button_handler(
 
     user = query.from_user
     user_id = user.id
+
+    if data.startswith("steam:"):
+        await steam_catalog_callback(query, context, data)
+        return
 
     if data.startswith("give:"):
         await contest_callback(update, context)
@@ -5900,6 +6057,7 @@ async def button_handler(
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
                 [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
+                [steam_nav_button()],
             ])
         )
         return
