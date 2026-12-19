@@ -1715,6 +1715,21 @@ def get_playstation_game_info(product_id, result_name=None, result_url=None):
                 print("PLATPRICES PRICE FALLBACK ERROR:", repr(fallback_error))
         raise
 
+def store_contact_rows(label, draft, copy_label="📋 نسخ سؤال السعر"):
+    # Telegram's clipboard button accepts up to 256 characters.
+    draft = " ".join(draft.split())[:256]
+    rows = [[InlineKeyboardButton(label, url=f"{ORDER_URL}?text={quote(draft, safe='')}")]]
+    if CopyTextButton is not None:
+        rows.append([InlineKeyboardButton(copy_label, copy_text=CopyTextButton(draft))])
+    return rows
+
+
+def store_price_inquiry_rows(product, platform=None):
+    name = " ".join(str(product or "").split())[:150] or "هذا المنتج"
+    subject = f"{name} على {platform}" if platform else name
+    return store_contact_rows("💬 اسأل إذا أكو سعر أرخص", f"السلام عليكم، أكو سعر أرخص لـ {subject}؟")
+
+
 def create_playstation_result(info):
     """Format PlayStation results to match the existing Xbox price card."""
     try_price = info["try_price"]
@@ -1742,6 +1757,7 @@ def create_playstation_result(info):
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("🛒 اطلب الآن", url=ORDER_URL)],
+        *store_price_inquiry_rows(normalize_edition_name(info["name"]), "PlayStation"),
         [InlineKeyboardButton("🔗 فتح اللعبة بمتجر PlayStation", url=info["url"])],
         [InlineKeyboardButton("🔙 تغيير المنصة", callback_data="platform:choose")],
     ])
@@ -2589,15 +2605,7 @@ def get_game_keyboard(
         ]
     ]
 
-    # Xbox price cards use this keyboard; PlayStation has its own formatter.
-    title = " ".join((normalize_edition_name(game_name) or "").split())[:150]
-    draft = f"السلام عليكم، أكو سعر أرخص للعبة {title} على Xbox؟" if title else "السلام عليكم، أكو سعر أرخص للعبة على Xbox؟"
-    buttons.insert(1, [
-        InlineKeyboardButton(
-            "💬 اسأل إذا أكو سعر أرخص",
-            url=f"{ORDER_URL}?text={quote(draft, safe='')}"
-        )
-    ])
+    buttons[1:1] = store_price_inquiry_rows(normalize_edition_name(game_name), "Xbox")
 
     # زر التنبيه يظهر فقط للألعاب العادية غير المخفضة.
     # DLC / Add-On / Expansion لا يظهر لها زر التنبيه.
@@ -3317,10 +3325,9 @@ async def steam_catalog_callback(query, context, data):
                 [b("إخفاء" if visible else "إظهار", callback_data=f"steam:{'hide' if visible else 'show'}:{game_id}:{page}")],
                 [b("⬅️ رجوع", callback_data=f"steam:manage:{page}")]]
     else:
-        from urllib.parse import quote
-        greeting = quote(f"السلام عليكم، أستفسر عن توفر {title} على Steam.")
-        rows = [[b("💬 استفسر عن التوفر", url=f"{ORDER_URL}?text={greeting}")],
-                [b("⬅️ رجوع", callback_data=f"steam:list:{page}")]]
+        name = " ".join(title.split())[:150]
+        rows = store_contact_rows("💬 استفسر عن التوفر", f"السلام عليكم، متوفرة لعبة {name} على Steam؟ وأكو سعر أرخص؟", "📋 نسخ استفسار ستيم")
+        rows.append([b("⬅️ رجوع", callback_data=f"steam:list:{page}")])
     await show_rental_order_menu(query, text, rows)
 
 
@@ -5002,7 +5009,7 @@ async def coupon_handler(query, context):
             ]); return
         rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price-coupon_discount(price,kind,value):,} دينار',
                   f'cp:request:{code}:{i}:{o}') for o, slot, days, price in options]
-        await show(RENTALS[i][0]+'\nاختار مدة الإيجار والسعر بعد خصم الكوبون. الكوبون ما ينضاف فوق تخفيضات الإيجار.',rows+[b('شوف سعر العرض بدون كوبون',f'rent:game:{i}'),b('رجوع',f'cp:games:{code}:{i//10}')]); return
+        await show(RENTALS[i][0]+'\nاختار مدة الإيجار والسعر بعد خصم الكوبون. الكوبون ما ينضاف فوق تخفيضات الإيجار.',rows + store_price_inquiry_rows(f'إيجار {RENTALS[i][0]}') + [b('شوف سعر العرض بدون كوبون',f'rent:game:{i}'),b('رجوع',f'cp:games:{code}:{i//10}')]); return
     if action=='request':
         o=int(p[4]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
@@ -5093,7 +5100,7 @@ async def loyalty_handler(query, context):
             msg = RENTALS[i][0]+ ('\nاختار أساسي لو ثانوي' if rental_is_bundle(i) else '\nاختار مدة الإيجار')
             if any(rental_offer_price(i, o, enabled)[2] > rental_offer_price(i, o, enabled)[3] for o, _, _, _ in options):
                 msg += '\n' + RENTAL_SALE_END_LABEL
-            await show(msg,rows+[b('رجوع',f'rent:game:{i}')]); return
+            await show(msg, rows + store_price_inquiry_rows(f'إيجار {RENTALS[i][0]}') + [b('رجوع',f'rent:game:{i}')]); return
         o=int(p[3]);
         if o not in range(3): await query.answer('خيار غير صالح'); return
         with coupon_db() as c:
@@ -5758,9 +5765,16 @@ def game_pass_order_rows(order, admin=False):
             rows.extend(payment_checkout_options("gp", oid)[1])
             if not method and not proof:
                 rows.append([b("إلغاء الطلب", callback_data=f"gpord:cancel:{oid}")])
+        item = f"{subscription_order_name(plan)} — {duration}"
+        if state == "awaiting_payment":
+            rows.extend(store_price_inquiry_rows(item))
         if state in ("preparing", "delivered"):
-            from urllib.parse import quote
-            rows.append([b("💬 تواصل مع الإدارة للاستلام", url=ORDER_URL + "?text=" + quote(f"السلام عليكم، بخصوص طلب {subscription_order_ref(oid, plan)}"))])
+            ref = subscription_order_ref(oid, plan)
+            rows.extend(store_contact_rows(
+                "💬 تواصل مع الإدارة للاستلام",
+                f"السلام عليكم، بخصوص طلب {ref}: {item}",
+                "📋 نسخ رسالة الاستلام",
+            ))
         rows.append([b("⬅️ طلباتي", callback_data="gpord:mine")])
     return rows
 
@@ -6384,6 +6398,7 @@ async def rental_handler(query, data, context):
         elif any(rental_state(i,s).startswith('🟢') for s in ('p','s')):
             rows+=b('🛒 اطلب التأجير',f'lo:options:{i}')
         if action=='game':
+            rows += store_price_inquiry_rows(f'إيجار {name}')
             if rental_is_bundle(i): rows+=b('🎮 شوف ألعاب البكج',f'rent:bundle_games:{i}')
             for slot,label in [('p','الأساسي'),('s','الثانوي')]:
                 if not rental_state(i,slot).startswith('🟢'): rows+=b(f'🔔 نبهني عند توفر {label}',f'rent:watch:{i}:{slot}')
@@ -6554,6 +6569,7 @@ async def button_handler(
             "\n".join(lines), parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([
                 *subscription_checkout_buttons(offers),
+                *store_price_inquiry_rows(f'بطاقات {label} التركية'),
                 *subscription_orders_menu_buttons(query),
                 [InlineKeyboardButton(f"⬅️ رجوع إلى {label}", callback_data=f"platform:{platform}")],
             ]),
@@ -6603,6 +6619,7 @@ async def button_handler(
         await query.answer()
         await query.edit_message_text(message, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
             *subscription_checkout_buttons(offers),
+            *store_price_inquiry_rows(f'اشتراك PlayStation Plus — {title}'),
             [InlineKeyboardButton("⬅️ رجوع لاشتراكات PlayStation", callback_data="psplus_menu")],
             [InlineKeyboardButton("🛒 كل الاشتراكات", callback_data="subscriptions:all")],
         ]))
@@ -6675,7 +6692,7 @@ async def button_handler(
                 lines.extend(f"▫️ {duration} — {amount:,} دينار" for duration, amount in prices)
                 lines.append("")
         lines.append("اختار المدة حتى تطلب الاشتراك من البوت:")
-        buttons = subscription_checkout_buttons(offers)
+        buttons = subscription_checkout_buttons(offers) + store_price_inquiry_rows(subscription_order_name(SUBSCRIPTION_CATEGORIES[key]))
         buttons.append([InlineKeyboardButton("⬅️ رجوع لاشتراكات Game Pass", callback_data="gpass_menu")])
         buttons.append([InlineKeyboardButton("🛒 كل الاشتراكات", callback_data="subscriptions:all")])
         await query.answer()
