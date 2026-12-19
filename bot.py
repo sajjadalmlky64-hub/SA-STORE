@@ -2854,7 +2854,7 @@ async def channel_invite_create(update, context):
         return
     msg = update.effective_message
     if len(context.args) != 2 or any(not re.fullmatch(r"[0-9]{1,2}", a) for a in context.args):
-        await msg.reply_text("للتشغيل فقط: /channel_invite_create 3 1\nالأول عدد الأيام والثاني أقل عدد دعوات للتأهل.")
+        await msg.reply_text("للتشغيل فقط: /channel_invite_create 5 3\nالأول عدد الأيام والثاني أقل عدد دعوات للتأهل.")
         return
     days, required = map(int, context.args)
     if not (1 <= days <= 30 and 1 <= required <= 50):
@@ -2937,7 +2937,7 @@ async def channel_invite_callback(query, context, data):
     if not campaign:
         text = "ماكو مسابقة دعوات مباشرة مفتوحة هسه."
         if is_owner:
-            text += "\nللتشغيل لما تكون جاهز: /channel_invite_create 3 1"
+            text += "\nللتشغيل لما تكون جاهز: /channel_invite_create 5 3"
         await show_rental_order_menu(query, text, [home])
         return
     cid, chat_id, ends, required, status, xbox, ps, _ = campaign
@@ -2966,9 +2966,8 @@ async def channel_invite_callback(query, context, data):
         from secrets import choice
         winners = {}
         for platform in CHANNEL_INVITE_PRIZES:
-            eligible = [(u, n) for (p, u), n in counts.items() if p == platform and n >= required]
-            highest = max((n for _, n in eligible), default=0)
-            winners[platform] = choice([u for u, n in eligible if n == highest]) if highest else None
+            eligible = sorted(u for (p, u), n in counts.items() if p == platform and n >= required)
+            winners[platform] = choice(eligible) if eligible else None
         with sqlite3.connect(DB_FILE) as c:
             changed = c.execute("UPDATE channel_invite_campaigns SET status='closed',xbox_winner=?,ps_winner=? "
                                 "WHERE id=? AND status='open'", (winners["xbox"], winners["ps"], cid)).rowcount
@@ -3019,7 +3018,7 @@ async def channel_invite_callback(query, context, data):
     title = f"🎁 مسابقة دعوات SA STORE\nالنهاية: {end_label} بتوقيت العراق."
     if not entry:
         await show_rental_order_menu(query, title + "\nالمشاركة مجانية. اختار جائزة وحدة.\n"
-             f"أعلى دعوات بكل قسم يفوز بشرط {required} دعوة على الأقل. التعادل يحسم بسحب مجاني.",
+             f"إذا وصلت {required} دعوة مؤهلة، تدخل بالسحب على جائزتك. الدعوات الزايدة ما تزيد فرصتك.",
              [[b("🟢 شهر Game Pass Ultimate", callback_data="cinv:xbox")],
               [b("🔵 شهر PlayStation Plus Deluxe", callback_data="cinv:ps")], home])
         return
@@ -3031,7 +3030,7 @@ async def channel_invite_callback(query, context, data):
         await show_rental_order_menu(query, title + f"\nجائزتك: {CHANNEL_INVITE_PRIZES[platform]}"
          f"\nدعواتك الحالية: {count} (أقل عدد للتأهل: {required})."
          f"\nشارك رابط القناة هذا ويا أصدقائك:\n{link}\n"
-         "الانضمام من رابطك ينحسب مرة وحدة إذا العضو بقى بالقناة. أعلى رصيد بكل قسم يفوز.",
+         "الانضمام من رابطك ينحسب مرة وحدة إذا العضو بقى بالقناة. كل متأهل إله فرصة وحدة بالسحب.",
              [[b("تحديث عدد الدعوات", callback_data="cinv:home")], home])
     except BadRequest as e:
         if "message is not modified" not in str(e).lower():
