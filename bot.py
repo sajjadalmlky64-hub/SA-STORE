@@ -11,6 +11,7 @@ import requests
 
 from datetime import datetime, timezone, timedelta
 from collections import Counter
+from urllib.parse import quote
 from telegram.error import BadRequest, Forbidden, TelegramError
 
 from telegram import (
