@@ -28,6 +28,7 @@ from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CommandHandler,
+    ChatMemberHandler,
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
@@ -2811,6 +2812,232 @@ async def contest_create(update,context):
         c.execute('INSERT INTO contests(prize,required,ends) VALUES(?,?,?)',(prize,required,datetime.now().timestamp()+days*86400))
     await update.message.reply_text('تم إنشاء المسابقة. انشر رابط البوت في القناة.')
 
+# Direct channel referral contests. Creating this schema never opens a contest.
+CHANNEL_INVITE_PRIZES = {"xbox": "Game Pass Ultimate لمدة شهر", "ps": "PlayStation Plus Deluxe لمدة شهر"}
+
+
+def channel_invite_init(c):
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS channel_invite_campaigns (
+        id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL,
+        required INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+        xbox_winner INTEGER, ps_winner INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS channel_invite_links (
+        cid INTEGER NOT NULL, uid INTEGER NOT NULL, platform TEXT NOT NULL, link TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(cid, uid)
+    );
+    CREATE TABLE IF NOT EXISTS channel_invite_entries (
+        cid INTEGER NOT NULL, invitee INTEGER NOT NULL, inviter INTEGER,
+        active INTEGER NOT NULL, PRIMARY KEY(cid, invitee)
+    );
+    CREATE INDEX IF NOT EXISTS channel_invite_by_owner ON channel_invite_entries(cid, inviter, active);
+    """)
+
+
+def channel_invite_campaign(c):
+    return c.execute("SELECT id,chat_id,ends,required,status,xbox_winner,ps_winner,starts "
+                     "FROM channel_invite_campaigns ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def channel_invite_owner(user_id):
+    return bool(ADMIN_CHAT_ID and str(user_id) == str(ADMIN_CHAT_ID))
+
+
+def channel_invite_member(member):
+    return member.status in ("member", "administrator", "creator") or (
+        member.status == "restricted" and bool(getattr(member, "is_member", False)))
+
+
+async def channel_invite_create(update, context):
+    if update.effective_chat.type != "private" or not channel_invite_owner(update.effective_user.id):
+        return
+    msg = update.effective_message
+    if len(context.args) != 2 or any(not re.fullmatch(r"[0-9]{1,2}", a) for a in context.args):
+        await msg.reply_text("للتشغيل فقط: /channel_invite_create 3 1\nالأول عدد الأيام والثاني أقل عدد دعوات للتأهل.")
+        return
+    days, required = map(int, context.args)
+    if not (1 <= days <= 30 and 1 <= required <= 50):
+        await msg.reply_text("حدد من 1 إلى 30 يوم، ومن 1 إلى 50 دعوة.")
+        return
+    try:
+        chat = await context.bot.get_chat(CONTEST_CHANNEL)
+        me = await context.bot.get_me()
+        admin = await context.bot.get_chat_member(chat.id, me.id)
+        if chat.type != "channel" or not (admin.status == "creator" or
+                 (admin.status == "administrator" and getattr(admin, "can_invite_users", False))):
+            raise ValueError()
+    except (TelegramError, ValueError):
+        await msg.reply_text("تأكد إن البوت مشرف بقناة المتجر وعنده صلاحية دعوة المستخدمين.")
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = channel_invite_campaign(c)
+        if existing and existing[4] == "open":
+            created = False
+        else:
+            start = int(datetime.now(timezone.utc).timestamp())
+            c.execute("INSERT INTO channel_invite_campaigns(chat_id,starts,ends,required) VALUES(?,?,?,?)",
+                      (chat.id, start, start + days * 86400, required))
+            created = True
+    await msg.reply_text("تم فتح المسابقة بالبوت. ما انرسل أي إعلان." if created else
+                         "اكو مسابقة دعوات مفتوحة. أغلقها قبل ما تفتح غيرها.")
+
+
+async def channel_invite_event(update, context):
+    event = update.chat_member
+    if not event or event.chat.type != "channel":
+        return
+    stamp = int(event.date.timestamp())
+    uid = event.new_chat_member.user.id
+    if event.new_chat_member.user.is_bot:
+        return
+    before, after = map(channel_invite_member, (event.old_chat_member, event.new_chat_member))
+    if before == after:
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = channel_invite_campaign(c)
+        if not row or row[4] != "open" or row[1] != event.chat.id or not row[7] <= stamp < row[2]:
+            return
+        if not after:
+            c.execute("UPDATE channel_invite_entries SET active=0 WHERE cid=? AND invitee=?", (row[0], uid))
+            return
+        invite = event.invite_link
+        owner = None
+        if invite:
+            known = c.execute("SELECT uid FROM channel_invite_links WHERE cid=? AND link=?",
+                              (row[0], invite.invite_link)).fetchone()
+            if known and known[0] != uid:
+                owner = known[0]
+        c.execute("INSERT OR IGNORE INTO channel_invite_entries VALUES(?,?,?,1)", (row[0], uid, owner))
+
+
+async def channel_invite_callback(query, context, data):
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالخاص.", show_alert=True)
+        return
+    parts = data.split(":")
+    action = parts[1]
+    uid = query.from_user.id
+    is_owner = channel_invite_owner(uid)
+    if action in ("admin", "draw") and not is_owner:
+        await query.answer("غير مصرح.", show_alert=True)
+        return
+    if action not in ("home", "xbox", "ps", "admin", "draw"):
+        await query.answer("خيار غير صالح.", show_alert=True)
+        return
+    b = InlineKeyboardButton
+    home = [b("⬅️ المسابقات", callback_data="give:show")]
+    back = [b("⬅️ مسابقة الدعوات", callback_data="cinv:home")]
+    with sqlite3.connect(DB_FILE) as c:
+        campaign = channel_invite_campaign(c)
+        entry = (c.execute("SELECT platform,link FROM channel_invite_links WHERE cid=? AND uid=?",
+                           (campaign[0], uid)).fetchone() if campaign else None)
+    if not campaign:
+        text = "ماكو مسابقة دعوات مباشرة مفتوحة هسه."
+        if is_owner:
+            text += "\nللتشغيل لما تكون جاهز: /channel_invite_create 3 1"
+        await show_rental_order_menu(query, text, [home])
+        return
+    cid, chat_id, ends, required, status, xbox, ps, _ = campaign
+    now = int(datetime.now(timezone.utc).timestamp())
+    if action == "draw":
+        if parts != ["cinv", "draw", str(cid)] or status != "open" or now < ends:
+            await show_rental_order_menu(query, "السحب متاح بعد انتهاء المدة، مرة وحدة.", [back, home])
+            return
+        with sqlite3.connect(DB_FILE) as c:
+            candidates = c.execute(
+                "SELECT l.uid,l.platform,e.invitee FROM channel_invite_links l JOIN channel_invite_entries e "
+                "ON l.cid=e.cid AND l.uid=e.inviter WHERE l.cid=? AND e.active=1 ORDER BY l.uid,e.invitee", (cid,)
+            ).fetchall()
+        await query.answer("جاري التحقق من العضوية.")
+        counts, checked = {}, {}
+        try:
+            for inviter, platform, invitee in candidates:
+                for user in (inviter, invitee):
+                    if user not in checked:
+                        checked[user] = channel_invite_member(await context.bot.get_chat_member(chat_id, user))
+                if checked[inviter] and checked[invitee]:
+                    counts[(platform, inviter)] = counts.get((platform, inviter), 0) + 1
+        except TelegramError:
+            await query.message.reply_text("تعذر التحقق من العضوية، ما تم اعتماد نتيجة. جرب مرة ثانية.")
+            return
+        from secrets import choice
+        winners = {}
+        for platform in CHANNEL_INVITE_PRIZES:
+            eligible = [(u, n) for (p, u), n in counts.items() if p == platform and n >= required]
+            highest = max((n for _, n in eligible), default=0)
+            winners[platform] = choice([u for u, n in eligible if n == highest]) if highest else None
+        with sqlite3.connect(DB_FILE) as c:
+            changed = c.execute("UPDATE channel_invite_campaigns SET status='closed',xbox_winner=?,ps_winner=? "
+                                "WHERE id=? AND status='open'", (winners["xbox"], winners["ps"], cid)).rowcount
+        if changed:
+            await query.message.reply_text(
+                f"النتيجة للإدارة فقط؛ ما انرسل إعلان.\nUltimate: {winners['xbox'] or 'لا يوجد مؤهل'}"
+                f"\nDeluxe: {winners['ps'] or 'لا يوجد مؤهل'}"
+            )
+        return
+    if status != "open" or now >= ends:
+        text = "انتهت مدة المشاركة بمسابقة الدعوات."
+        rows = [home]
+        if is_owner and status == "open":
+            rows.insert(0, [b("اعتماد الفائزين بدون نشر", callback_data=f"cinv:draw:{cid}")])
+        elif is_owner:
+            text += f"\nUltimate: {xbox or 'لا يوجد مؤهل'}\nDeluxe: {ps or 'لا يوجد مؤهل'}"
+        await show_rental_order_menu(query, text, rows)
+        return
+    if action in CHANNEL_INVITE_PRIZES and not entry:
+        await query.answer()
+        try:
+            member = await context.bot.get_chat_member(chat_id, uid)
+            if not channel_invite_member(member):
+                await query.message.reply_text("انضم لقناة المتجر أولا وبعدين اختار جائزتك.",
+                    reply_markup=InlineKeyboardMarkup([[b("افتح القناة", url=CONTEST_URL)], back]))
+                return
+            invite = await context.bot.create_chat_invite_link(chat_id, expire_date=ends, name=f"SA {cid} {uid}")
+        except TelegramError:
+            await query.message.reply_text("تعذر إنشاء رابط الدعوة هسه. تأكد من الاشتراك وحاول مرة ثانية.")
+            return
+        kept = False
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = channel_invite_campaign(c)
+            if current and current[0] == cid and current[4] == "open" and current[2] > datetime.now(timezone.utc).timestamp():
+                kept = bool(c.execute("INSERT OR IGNORE INTO channel_invite_links VALUES(?,?,?,?)",
+                                      (cid, uid, action, invite.invite_link)).rowcount)
+        if not kept:
+            try:
+                await context.bot.revoke_chat_invite_link(chat_id, invite.invite_link)
+            except TelegramError:
+                pass
+        await query.message.reply_text("رابطك جاهز. افتحه من زر مسابقة الدعوات." if kept else
+                                       "ما انحفظ رابط جديد. ارجع لقائمة المسابقة وتأكد.",
+                                       reply_markup=InlineKeyboardMarkup([back]))
+        return
+    end_label = datetime.fromtimestamp(ends, timezone(timedelta(hours=3))).strftime("%Y/%m/%d %H:%M")
+    title = f"🎁 مسابقة دعوات SA STORE\nالنهاية: {end_label} بتوقيت العراق."
+    if not entry:
+        await show_rental_order_menu(query, title + "\nالمشاركة مجانية. اختار جائزة وحدة.\n"
+             f"أعلى دعوات بكل قسم يفوز بشرط {required} دعوة على الأقل. التعادل يحسم بسحب مجاني.",
+             [[b("🟢 شهر Game Pass Ultimate", callback_data="cinv:xbox")],
+              [b("🔵 شهر PlayStation Plus Deluxe", callback_data="cinv:ps")], home])
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        count = c.execute("SELECT COUNT(*) FROM channel_invite_entries WHERE cid=? AND inviter=? AND active=1",
+                          (cid, uid)).fetchone()[0]
+    platform, link = entry
+    try:
+        await show_rental_order_menu(query, title + f"\nجائزتك: {CHANNEL_INVITE_PRIZES[platform]}"
+         f"\nدعواتك الحالية: {count} (أقل عدد للتأهل: {required})."
+         f"\nشارك رابط القناة هذا ويا أصدقائك:\n{link}\n"
+         "الانضمام من رابطك ينحسب مرة وحدة إذا العضو بقى بالقناة. أعلى رصيد بكل قسم يفوز.",
+             [[b("تحديث عدد الدعوات", callback_data="cinv:home")], home])
+    except BadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
 async def contest_callback(update,context):
     import secrets
     q=update.callback_query; uid=q.from_user.id; action=q.data.split(':')[1]
@@ -2828,8 +3055,9 @@ async def contest_callback(update,context):
             text+=f'\nالجائزة: {row[1]}\nالمسجلون: {n}\nالحالة: {row[5]}'
             if row[5]=='open': buttons=[[InlineKeyboardButton('سحب بعد انتهاء المدة',callback_data='give:draw')],[InlineKeyboardButton('إلغاء المسابقة',callback_data='give:cancel')]]
         await q.edit_message_text(text,reply_markup=InlineKeyboardMarkup(buttons+[back])); return
+    direct = [InlineKeyboardButton('🔗 مسابقة دعوات القناة',callback_data='cinv:home')]
     if not row:
-        await q.edit_message_text('لا توجد مسابقة حالياً.',reply_markup=InlineKeyboardMarkup([back])); return
+        await q.edit_message_text('🎁 مسابقات SA STORE',reply_markup=InlineKeyboardMarkup([direct,back])); return
     cid,prize,required,ends,winner,status=row
     if action=='cancel':
         with sqlite3.connect(DB_FILE) as c: c.execute("UPDATE contests SET status='cancelled' WHERE id=? AND status='open'",(cid,))
@@ -2860,7 +3088,7 @@ async def contest_callback(update,context):
             except Exception: await q.message.reply_text('تعذر إشعار الفائز.')
         return
     if status!='open' or datetime.now().timestamp()>=ends:
-        await q.edit_message_text('انتهت المسابقة أو أُغلقت.'+(f'\nمعرف الفائز: {winner}' if winner else ''),reply_markup=InlineKeyboardMarkup([back])); return
+        await q.edit_message_text('انتهت المسابقة أو أُغلقت.'+(f'\nمعرف الفائز: {winner}' if winner else ''),reply_markup=InlineKeyboardMarkup([direct,back])); return
     with sqlite3.connect(DB_FILE) as c:
         c.execute('INSERT OR IGNORE INTO contest_entries VALUES(?,?,NULL,?)',(cid,uid,datetime.now().timestamp()))
         refs=c.execute('SELECT uid FROM contest_entries WHERE cid=? AND ref=?',(cid,uid)).fetchall()
@@ -2873,7 +3101,7 @@ async def contest_callback(update,context):
     me=await context.bot.get_me(); link=f'https://t.me/{me.username}?start=g_{cid}_{uid}'
     end=datetime.fromtimestamp(ends,timezone(timedelta(hours=3))).strftime('%Y/%m/%d %H:%M')
     text=f'🎁 مسابقة SA STORE\nالجائزة: {prize}\nالدعوات: {count}/{required}\nالاشتراك: '+('✅' if member else '❌')+f'\nالنهاية: {end} بتوقيت العراق\n'+('✅ مؤهل للسحب حالياً' if member and count>=required else 'أكمل الشروط للدخول في السحب')+f'\nشارك رابطك مع أصدقاء جدد في المسابقة:\n{link}\nالمشاركة مجانية. يجب استمرار الاشتراك حتى السحب.'
-    await q.edit_message_text(text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('اشترك بالقناة',url=CONTEST_URL)],[InlineKeyboardButton('تحديث الدعوات والتحقق',callback_data='give:show')],back]))
+    await q.edit_message_text(text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('اشترك بالقناة',url=CONTEST_URL)],[InlineKeyboardButton('تحديث الدعوات والتحقق',callback_data='give:show')],direct,back]))
 
 
 def init_steam_catalog(cursor):
@@ -6030,6 +6258,10 @@ async def button_handler(
         await steam_catalog_callback(query, context, data)
         return
 
+    if data.startswith("cinv:"):
+        await channel_invite_callback(query, context, data)
+        return
+
     if data.startswith("give:"):
         await contest_callback(update, context)
         return
@@ -7229,6 +7461,8 @@ async def start_store_runtime(application: Application):
         return
     init_database()
     contest_init()
+    with sqlite3.connect(DB_FILE) as c:
+        channel_invite_init(c)
     catalog_load()
     if RAILWAY_STORAGE_ENABLED and verified_storage_mount():
         install_rental_bundle()
@@ -7370,6 +7604,8 @@ def main():
     application.add_handler(CommandHandler(["supplier_forward_on", "supplier_forward_off"], supplier_forward_control))
     application.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, catalog_input), group=-2)
     application.add_handler(CommandHandler("giveaway_create", contest_create))
+    application.add_handler(CommandHandler("channel_invite_create", channel_invite_create))
+    application.add_handler(ChatMemberHandler(channel_invite_event, ChatMemberHandler.CHAT_MEMBER))
     application.add_handler(CommandHandler("coupon", coupon_create))
     application.add_handler(MessageHandler(filters.PHOTO, rental_photo))
     application.add_handler(
@@ -7386,7 +7622,9 @@ def main():
     )
 
     application.run_polling(
-        drop_pending_updates=True
+        drop_pending_updates=True,
+        allowed_updates=[Update.MESSAGE, Update.EDITED_MESSAGE, Update.CHANNEL_POST, Update.EDITED_CHANNEL_POST,
+                         Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER, Update.CHAT_MEMBER],
     )
 
 
