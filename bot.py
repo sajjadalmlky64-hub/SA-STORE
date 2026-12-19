@@ -3346,6 +3346,10 @@ async def steam_catalog_input(update, context):
     raise ApplicationHandlerStop
 
 
+def broadcast_menu_button():
+    return InlineKeyboardButton("📢 نشر جماعي", callback_data="cat:broadcast")
+
+
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -3354,6 +3358,9 @@ async def start(
         return
 
     await contest_join(update, context)
+    if context.user_data.get("catalog_input", (None,))[0] == "broadcast":
+        context.user_data.pop("catalog_input", None)
+    context.user_data.pop("broadcast_draft", None)
     context.user_data.pop("steam_catalog_input", None)
     context.user_data.pop("subscription_delivery_input", None)
     context.user_data.pop("subscription_delivery_confirm", None)
@@ -3379,6 +3386,7 @@ async def start(
         buttons.append([InlineKeyboardButton("🧾 سجل الطلبات", callback_data="adminorders")])
         if update.effective_chat.type == "private":
             buttons.extend([
+                [broadcast_menu_button()],
                 [InlineKeyboardButton("⚙️ إدارة طلبات الاشتراكات والبطاقات", callback_data="gpord:admin")],
                 [InlineKeyboardButton("💰 تعديل أسعار الاشتراكات والبطاقات", callback_data="subprice:menu")],
             ])
@@ -4515,11 +4523,16 @@ async def catalog_input(update,context):
     if not m: return
     action,i=pending
     if action=='broadcast':
+        if update.effective_chat.type != 'private':
+            return
         if not (m.text or m.photo):
             await m.reply_text('أرسل نص أو صورة مع وصف.'); raise ApplicationHandlerStop
         context.user_data['broadcast_draft']=(m.chat_id,m.message_id)
         context.user_data.pop('catalog_input',None)
-        await m.reply_text('هذه معاينة الإعلان أعلاه. تأكيد الإرسال؟',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('إرسال للجميع',callback_data='cat:send'),InlineKeyboardButton('إلغاء',callback_data='cat:cancel')]]))
+        await m.reply_text('راجع رسالتك أعلاه. ما ينرسل الإعلان إلا بعد التأكيد.', reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton('تأكيد الإرسال للجميع', callback_data=f'cat:send:{m.message_id}'),
+            InlineKeyboardButton('إلغاء', callback_data=f'cat:bcancel:{m.message_id}'),
+        ]]))
         raise ApplicationHandlerStop
     try:
         if action=='add':
@@ -4546,7 +4559,20 @@ async def catalog_callback(query,context):
         await query.answer('غير مصرح',show_alert=True); return
     parts=query.data.split(':'); action=parts[1]
     back=InlineKeyboardMarkup([[InlineKeyboardButton('إلغاء / رجوع',callback_data='cat:cancel')]])
+    if action in ('broadcast', 'send', 'bcancel') and query.message.chat.type != 'private':
+        await query.answer('النشر الجماعي متاح بالخاص فقط.', show_alert=True)
+        return
+    if action in ('send', 'bcancel') and (action == 'send' or len(parts) > 2):
+        draft = context.user_data.get('broadcast_draft')
+        if not draft or parts[2:] != [str(draft[1])] or draft[0] != query.message.chat.id:
+            await query.answer('هذي المعاينة قديمة. افتح «نشر جماعي» وراجع الإعلان الحالي.', show_alert=True)
+            return
     await query.answer()
+    if action=='bcancel':
+        context.user_data.pop('catalog_input', None)
+        context.user_data.pop('broadcast_draft', None)
+        await query.edit_message_text('تم إلغاء الإعلان.', reply_markup=InlineKeyboardMarkup([[broadcast_menu_button()]]))
+        return
     if action=='cancel':
         context.user_data.pop('catalog_input',None); context.user_data.pop('broadcast_draft',None)
         await rental_handler(query,'rent:admin:0',context); return
@@ -4564,8 +4590,11 @@ async def catalog_callback(query,context):
         await query.message.reply_text(f'تم الإرسال: {ok}\nتعذر: {failed}')
         return
     if action=='broadcast':
+        context.user_data.pop('broadcast_draft', None)
         context.user_data['catalog_input']=(action,0)
-        await query.edit_message_text('أرسل الإعلان نصاً أو صورة مع وصف.',reply_markup=back); return
+        await query.edit_message_text('أرسل نص الإعلان أو صورة ويا وصف، وبعدين راجع المعاينة قبل التأكيد.',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('إلغاء', callback_data='cat:bcancel')]]))
+        return
     i=int(parts[2]) if len(parts)>2 else len(RENTALS)
     if action=='delete':
         await query.edit_message_text('تأكيد إخفاء '+RENTALS[i][0]+' من قائمة الزبائن؟',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('تأكيد',callback_data=f'cat:hide:{i}')],[InlineKeyboardButton('إلغاء',callback_data='cat:cancel')]])); return
