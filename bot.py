@@ -2588,6 +2588,16 @@ def get_game_keyboard(
         ]
     ]
 
+    # Xbox price cards use this keyboard; PlayStation has its own formatter.
+    title = " ".join((normalize_edition_name(game_name) or "").split())[:150]
+    draft = f"السلام عليكم، أكو سعر أرخص للعبة {title} على Xbox؟" if title else "السلام عليكم، أكو سعر أرخص للعبة على Xbox؟"
+    buttons.insert(1, [
+        InlineKeyboardButton(
+            "💬 اسأل إذا أكو سعر أرخص",
+            url=f"{ORDER_URL}?text={quote(draft, safe='')}"
+        )
+    ])
+
     # زر التنبيه يظهر فقط للألعاب العادية غير المخفضة.
     # DLC / Add-On / Expansion لا يظهر لها زر التنبيه.
     if not has_discount and not is_dlc_title(game_name):
