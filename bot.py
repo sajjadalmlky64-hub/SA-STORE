@@ -2832,6 +2832,9 @@ def channel_invite_init(c):
         active INTEGER NOT NULL, PRIMARY KEY(cid, invitee)
     );
     CREATE INDEX IF NOT EXISTS channel_invite_by_owner ON channel_invite_entries(cid, inviter, active);
+    CREATE TABLE IF NOT EXISTS channel_invite_notices (
+        cid INTEGER NOT NULL, uid INTEGER NOT NULL, PRIMARY KEY(cid, uid)
+    );
     """)
 
 
@@ -2854,7 +2857,7 @@ async def channel_invite_create(update, context):
         return
     msg = update.effective_message
     if len(context.args) != 2 or any(not re.fullmatch(r"[0-9]{1,2}", a) for a in context.args):
-        await msg.reply_text("للتشغيل فقط: /channel_invite_create 3 1\nالأول عدد الأيام والثاني أقل عدد دعوات للتأهل.")
+        await msg.reply_text("للتشغيل فقط: /channel_invite_create 5 3\nالأول عدد الأيام والثاني أقل عدد دعوات للتأهل.")
         return
     days, required = map(int, context.args)
     if not (1 <= days <= 30 and 1 <= required <= 50):
@@ -2892,6 +2895,7 @@ async def channel_invite_event(update, context):
     uid = event.new_chat_member.user.id
     if event.new_chat_member.user.is_bot:
         return
+    notify_owner = None
     before, after = map(channel_invite_member, (event.old_chat_member, event.new_chat_member))
     if before == after:
         return
@@ -2910,7 +2914,29 @@ async def channel_invite_event(update, context):
                               (row[0], invite.invite_link)).fetchone()
             if known and known[0] != uid:
                 owner = known[0]
-        c.execute("INSERT OR IGNORE INTO channel_invite_entries VALUES(?,?,?,1)", (row[0], uid, owner))
+        inserted = c.execute("INSERT OR IGNORE INTO channel_invite_entries VALUES(?,?,?,1)", (row[0], uid, owner)).rowcount
+        if inserted and owner and datetime.now(timezone.utc).timestamp() < row[2]:
+            qualifies = c.execute(
+                "SELECT 1 FROM channel_invite_links WHERE cid=? AND uid=? AND platform='' AND "
+                "(SELECT COUNT(*) FROM channel_invite_entries WHERE cid=? AND inviter=? AND active=1)>=?",
+                (row[0], owner, row[0], owner, row[3]),
+            ).fetchone()
+            if qualifies and c.execute("INSERT OR IGNORE INTO channel_invite_notices VALUES(?,?)",
+                                       (row[0], owner)).rowcount:
+                notify_owner = owner
+    if notify_owner:
+        try:
+            await context.bot.send_message(notify_owner, "🎉 كملت الدعوات المطلوبة! تريد Ultimate لو Deluxe؟",
+                                           reply_markup=InlineKeyboardMarkup(channel_invite_prize_rows(row[0])))
+        except TelegramError:
+            pass
+
+
+def channel_invite_prize_rows(cid):
+    return [
+        [InlineKeyboardButton("🟢 شهر Game Pass Ultimate", callback_data=f"cinv:xbox:{cid}")],
+        [InlineKeyboardButton("🔵 شهر PlayStation Plus Deluxe", callback_data=f"cinv:ps:{cid}")],
+    ]
 
 
 async def channel_invite_callback(query, context, data):
@@ -2924,7 +2950,7 @@ async def channel_invite_callback(query, context, data):
     if action in ("admin", "draw") and not is_owner:
         await query.answer("غير مصرح.", show_alert=True)
         return
-    if action not in ("home", "xbox", "ps", "admin", "draw"):
+    if action not in ("home", "xbox", "ps", "link", "admin", "draw"):
         await query.answer("خيار غير صالح.", show_alert=True)
         return
     b = InlineKeyboardButton
@@ -2937,7 +2963,7 @@ async def channel_invite_callback(query, context, data):
     if not campaign:
         text = "ماكو مسابقة دعوات مباشرة مفتوحة هسه."
         if is_owner:
-            text += "\nللتشغيل لما تكون جاهز: /channel_invite_create 3 1"
+            text += "\nللتشغيل لما تكون جاهز: /channel_invite_create 5 3"
         await show_rental_order_menu(query, text, [home])
         return
     cid, chat_id, ends, required, status, xbox, ps, _ = campaign
@@ -2949,7 +2975,7 @@ async def channel_invite_callback(query, context, data):
         with sqlite3.connect(DB_FILE) as c:
             candidates = c.execute(
                 "SELECT l.uid,l.platform,e.invitee FROM channel_invite_links l JOIN channel_invite_entries e "
-                "ON l.cid=e.cid AND l.uid=e.inviter WHERE l.cid=? AND e.active=1 ORDER BY l.uid,e.invitee", (cid,)
+                "ON l.cid=e.cid AND l.uid=e.inviter WHERE l.cid=? AND l.platform IN ('xbox','ps') AND e.active=1 ORDER BY l.uid,e.invitee", (cid,)
             ).fetchall()
         await query.answer("جاري التحقق من العضوية.")
         counts, checked = {}, {}
@@ -2966,9 +2992,8 @@ async def channel_invite_callback(query, context, data):
         from secrets import choice
         winners = {}
         for platform in CHANNEL_INVITE_PRIZES:
-            eligible = [(u, n) for (p, u), n in counts.items() if p == platform and n >= required]
-            highest = max((n for _, n in eligible), default=0)
-            winners[platform] = choice([u for u, n in eligible if n == highest]) if highest else None
+            eligible = sorted(u for (p, u), n in counts.items() if p == platform and n >= required)
+            winners[platform] = choice(eligible) if eligible else None
         with sqlite3.connect(DB_FILE) as c:
             changed = c.execute("UPDATE channel_invite_campaigns SET status='closed',xbox_winner=?,ps_winner=? "
                                 "WHERE id=? AND status='open'", (winners["xbox"], winners["ps"], cid)).rowcount
@@ -2987,7 +3012,25 @@ async def channel_invite_callback(query, context, data):
             text += f"\nUltimate: {xbox or 'لا يوجد مؤهل'}\nDeluxe: {ps or 'لا يوجد مؤهل'}"
         await show_rental_order_menu(query, text, rows)
         return
-    if action in CHANNEL_INVITE_PRIZES and not entry:
+    if action in CHANNEL_INVITE_PRIZES:
+        if parts != ["cinv", action, str(cid)] or not entry or entry[0]:
+            await query.answer("الخيار مو متاح لهالمسابقة أو الجائزة مختارة من قبل.", show_alert=True)
+            return
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("BEGIN IMMEDIATE")
+            current = channel_invite_campaign(c)
+            approved = bool(current and current[0] == cid and current[4] == "open"
+                            and current[2] > datetime.now(timezone.utc).timestamp()
+                            and c.execute(
+                                "UPDATE channel_invite_links SET platform=? WHERE cid=? AND uid=? AND platform='' "
+                                "AND (SELECT COUNT(*) FROM channel_invite_entries WHERE cid=? AND inviter=? AND active=1)>=?",
+                                (action, cid, uid, cid, uid, required),
+                            ).rowcount)
+        await query.answer()
+        result = f"ثبتنا اختيارك: {CHANNEL_INVITE_PRIZES[action]}. تدخل السحب إذا بقيت دعواتك مؤهلة." if approved else "بعدك ما مستوفي العدد، أو الخيار مو متاح."
+        await query.message.reply_text(result, reply_markup=InlineKeyboardMarkup([back]))
+        return
+    if action == "link" and not entry:
         await query.answer()
         try:
             member = await context.bot.get_chat_member(chat_id, uid)
@@ -3005,7 +3048,7 @@ async def channel_invite_callback(query, context, data):
             current = channel_invite_campaign(c)
             if current and current[0] == cid and current[4] == "open" and current[2] > datetime.now(timezone.utc).timestamp():
                 kept = bool(c.execute("INSERT OR IGNORE INTO channel_invite_links VALUES(?,?,?,?)",
-                                      (cid, uid, action, invite.invite_link)).rowcount)
+                                      (cid, uid, "", invite.invite_link)).rowcount)
         if not kept:
             try:
                 await context.bot.revoke_chat_invite_link(chat_id, invite.invite_link)
@@ -3018,21 +3061,24 @@ async def channel_invite_callback(query, context, data):
     end_label = datetime.fromtimestamp(ends, timezone(timedelta(hours=3))).strftime("%Y/%m/%d %H:%M")
     title = f"🎁 مسابقة دعوات SA STORE\nالنهاية: {end_label} بتوقيت العراق."
     if not entry:
-        await show_rental_order_menu(query, title + "\nالمشاركة مجانية. اختار جائزة وحدة.\n"
-             f"أعلى دعوات بكل قسم يفوز بشرط {required} دعوة على الأقل. التعادل يحسم بسحب مجاني.",
-             [[b("🟢 شهر Game Pass Ultimate", callback_data="cinv:xbox")],
-              [b("🔵 شهر PlayStation Plus Deluxe", callback_data="cinv:ps")], home])
+        await show_rental_order_menu(query, title + "\nالمشاركة مجانية.\n"
+             f"كمل {required} دعوة مؤهلة، وبعدين اختار Ultimate لو Deluxe. الدعوات الزايدة ما تزيد فرصتك.",
+             [[b("🔗 طلع رابط دعوتك", callback_data="cinv:link")], home])
         return
     with sqlite3.connect(DB_FILE) as c:
         count = c.execute("SELECT COUNT(*) FROM channel_invite_entries WHERE cid=? AND inviter=? AND active=1",
                           (cid, uid)).fetchone()[0]
     platform, link = entry
+    prizes = channel_invite_prize_rows(cid) if not platform and count >= required else []
+    progress = ("\nاختار جائزة حتى تدخل السحب." if prizes else
+                f"\nجائزتك: {CHANNEL_INVITE_PRIZES[platform]}" if platform else
+                "\nاختيار الجائزة يفتح بعد اكتمال الدعوات.")
     try:
-        await show_rental_order_menu(query, title + f"\nجائزتك: {CHANNEL_INVITE_PRIZES[platform]}"
-         f"\nدعواتك الحالية: {count} (أقل عدد للتأهل: {required})."
+        await show_rental_order_menu(query, title + progress
+         + f"\nدعواتك الحالية: {count} (أقل عدد للتأهل: {required})."
          f"\nشارك رابط القناة هذا ويا أصدقائك:\n{link}\n"
-         "الانضمام من رابطك ينحسب مرة وحدة إذا العضو بقى بالقناة. أعلى رصيد بكل قسم يفوز.",
-             [[b("تحديث عدد الدعوات", callback_data="cinv:home")], home])
+         "الانضمام من رابطك ينحسب مرة وحدة إذا العضو بقى بالقناة. كل متأهل إله فرصة وحدة بالسحب.",
+             prizes + [[b("تحديث عدد الدعوات", callback_data="cinv:home")], home])
     except BadRequest as e:
         if "message is not modified" not in str(e).lower():
             raise
