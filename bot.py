@@ -1,3 +1,4 @@
+import time
 import os
 import re
 import html
@@ -6040,7 +6041,7 @@ async def payment_method_callback(query, context, data):
     rows = []
     if CopyTextButton is not None:
         rows.append([InlineKeyboardButton("📋 نسخ رقم التحويل", copy_text=CopyTextButton(number))])
-    rows.append([InlineKeyboardButton("📸 إرسال سكرين التحويل", callback_data=f"payproof:{kind}:{order_id}:{key}")])
+    rows.append([InlineKeyboardButton("📸 أرسل إثبات الدفع", callback_data=f"payproof:{kind}:{order_id}:{key}")])
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
     amount = payment_method_amount(kind, order_id, key, order[1])
     if amount != order[1]:
@@ -6049,7 +6050,8 @@ async def payment_method_callback(query, context, data):
         subtotal = f"المبلغ المطلوب: {amount:,} دينار"
     await query.message.reply_text(
         f"💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
-        "بعد ما تحوّل، اضغط «إرسال سكرين التحويل» وردّ بصورة الإثبات.",
+        "<b>1.</b> انسخ رقم التحويل وحوّل المبلغ.\n"
+        "<b>2.</b> اضغط «أرسل إثبات الدفع» ودز صورة التحويل.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(rows),
     )
@@ -6097,24 +6099,56 @@ async def payment_proof_prompt(query, context, data):
         return
     await query.answer()
     label = RENTAL_PAYMENT_METHODS[key][0] if key else None
-    suffix = f" عبر {label}" if label else ""
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
     amount = payment_method_amount(kind, order_id, key, order[1])
-    total = f" المبلغ المطلوب: {amount:,} رصيد آسيا." if amount != order[1] else ""
-    prompt = await query.message.reply_text(f'ردّ على هالرسالة بسكرين التحويل لطلب {order_ref}{suffix}.{total} الصورة تروح للإدارة، وما تأكد الدفع تلقائياً.', reply_markup=ForceReply())
-    context.user_data['payment_proof_input'] = (kind, order_id, prompt.message_id, label)
+    unit = "رصيد آسيا" if amount != order[1] else "دينار"
+    prompt = await query.message.reply_text(
+        f"📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
+        reply_markup=ForceReply(),
+    )
+    context.user_data["payment_proof_input"] = (kind, order_id, prompt.message_id, label, key, time.monotonic() + 600)
+
+
+def payment_proof_photo_route(message, pending, now, has_rental_qr):
+    if is_reply_to_rental_prompt(message, pending[2]):
+        return "proof"
+    if getattr(message, "reply_to_message", None) or len(pending) != 6:
+        return "other"
+    if now > pending[5]:
+        return "expired"
+    return "reply_required" if has_rental_qr() else "proof"
 
 
 async def submit_payment_proof(update, context):
-    pending = context.user_data.get('payment_proof_input')
-    if not pending or not is_reply_to_rental_prompt(update.message, pending[2]):
+    pending = context.user_data.get("payment_proof_input")
+    if not pending:
         return False
-    kind, order_id, _, method_label = pending
+    kind, order_id, _, method_label = pending[:4]
     uid = update.effective_user.id
+
+    def awaiting_qr():
+        with sqlite3.connect(DB_FILE) as c:
+            return bool(c.execute(
+                "SELECT 1 FROM rental_delivery d JOIN rentals r USING(game,slot) "
+                "WHERE d.uid=? AND d.status IN ('waiting','sent') AND r.state='download' LIMIT 1",
+                (uid,),
+            ).fetchone())
+
+    route = payment_proof_photo_route(update.message, pending, time.monotonic(), awaiting_qr)
+    if route == "other":
+        return False
+    if route == "expired":
+        context.user_data.pop("payment_proof_input", None)
+        await update.message.reply_text("ما انرسلت الصورة. إذا هاي صورة التحويل، اضغط «أرسل إثبات الدفع» مرة ثانية. إذا هي باركود تسجيل الدخول، دزها من جديد.")
+        return True
+    if route == "reply_required":
+        await update.message.reply_text("عندك طلب ينتظر باركود تسجيل الدخول هم. رد على رسالة «دز صورة التحويل» حتى تنحسب الصورة إثبات دفع للطلب الصحيح. إذا تريد ترسل الباركود بدالها، اكتب /start وبعدين دز الباركود.")
+        return True
     order = pending_payment_order(kind, order_id, uid)
-    if not order:
+    method_changed = len(pending) == 6 and pending[4] is not None and pending[4] != chosen_payment_method(kind, order_id, uid)
+    if not order or method_changed:
         context.user_data.pop('payment_proof_input', None)
-        await update.message.reply_text('هذا الطلب لم يعد بانتظار الدفع.')
+        await update.message.reply_text("ما انرسلت الصورة. الطلب مو بانتظار الدفع بهالطريقة؛ ارجع للطلب وتأكد.")
         return True
     if kind == "gp":
         return await game_pass_payment_proof(update, context, order_id)
@@ -6131,7 +6165,7 @@ async def submit_payment_proof(update, context):
         await update.message.reply_text('ما وصل الإثبات للإدارة. حاول ترد على طلب الصورة مرة ثانية.')
         return True
     context.user_data.pop('payment_proof_input', None)
-    await update.message.reply_text('وصل إثبات الدفع للإدارة. انتظر مراجعة الطلب.')
+    await update.message.reply_text(f'✅ وصل إثبات الدفع لطلب #{order_id}. هسه بانتظار مراجعة الإدارة؛ لا تحوّل مرة ثانية.')
     return True
 
 
