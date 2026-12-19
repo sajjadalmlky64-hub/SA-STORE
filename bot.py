@@ -2843,6 +2843,35 @@ def channel_invite_campaign(c):
                      "FROM channel_invite_campaigns ORDER BY id DESC LIMIT 1").fetchone()
 
 
+def channel_invite_keep_pending():
+    # Keep queued membership events when restarting during an active contest.
+    from pathlib import Path
+    try:
+        with sqlite3.connect(Path(DB_FILE).as_uri() + "?mode=ro", uri=True) as c:
+            campaign = channel_invite_campaign(c)
+            return bool(campaign and campaign[4] == "open"
+                        and campaign[2] > datetime.now(timezone.utc).timestamp())
+    except (sqlite3.Error, ValueError):
+        return False
+
+
+def channel_invite_stats(c, cid, required):
+    row = c.execute("""
+        SELECT COUNT(*), COALESCE(SUM(n),0),
+               COUNT(CASE WHEN n>=? THEN 1 END),
+               COUNT(CASE WHEN n>=? AND platform='xbox' THEN 1 END),
+               COUNT(CASE WHEN n>=? AND platform='ps' THEN 1 END)
+        FROM (
+            SELECT l.uid,l.platform,COUNT(e.invitee) AS n
+            FROM channel_invite_links l
+            LEFT JOIN channel_invite_entries e
+              ON e.cid=l.cid AND e.inviter=l.uid AND e.active=1
+            WHERE l.cid=? GROUP BY l.uid,l.platform
+        )
+    """, (required, required, required, cid)).fetchone()
+    return row
+
+
 def channel_invite_owner(user_id):
     return bool(ADMIN_CHAT_ID and str(user_id) == str(ADMIN_CHAT_ID))
 
@@ -2968,6 +2997,24 @@ async def channel_invite_callback(query, context, data):
         return
     cid, chat_id, ends, required, status, xbox, ps, _ = campaign
     now = int(datetime.now(timezone.utc).timestamp())
+    if action == "admin":
+        with sqlite3.connect(DB_FILE) as c:
+            participants, joins, qualified, ultimate, deluxe = channel_invite_stats(c, cid, required)
+        text = ("📊 إحصائيات مسابقة دعوات القناة\n"
+                f"المشاركون اللي طلعوا رابط: {participants}\n"
+                f"الانضمامات المحتسبة: {joins}\n"
+                f"اللي كملوا {required} دعوات: {qualified}\n"
+                f"اختاروا Ultimate: {ultimate}\n"
+                f"اختاروا Deluxe: {deluxe}\n"
+                f"متأهلين بعدهم ما اختاروا: {qualified - ultimate - deluxe}\n\n"
+                "الأعداد حسب سجل البوت. عند السحب ينراجع الاشتراك بالقناة من جديد.")
+        rows = [[b("🔄 تحديث الإحصائيات", callback_data="cinv:admin")], back, home]
+        try:
+            await show_rental_order_menu(query, text, rows)
+        except BadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                raise
+        return
     if action == "draw":
         if parts != ["cinv", "draw", str(cid)] or status != "open" or now < ends:
             await show_rental_order_menu(query, "السحب متاح بعد انتهاء المدة، مرة وحدة.", [back, home])
@@ -3100,6 +3147,7 @@ async def contest_callback(update,context):
             with sqlite3.connect(DB_FILE) as c: n=c.execute('SELECT COUNT(*) FROM contest_entries WHERE cid=?',(row[0],)).fetchone()[0]
             text+=f'\nالجائزة: {row[1]}\nالمسجلون: {n}\nالحالة: {row[5]}'
             if row[5]=='open': buttons=[[InlineKeyboardButton('سحب بعد انتهاء المدة',callback_data='give:draw')],[InlineKeyboardButton('إلغاء المسابقة',callback_data='give:cancel')]]
+        buttons.append([InlineKeyboardButton('📊 إحصائيات مسابقة الدعوات',callback_data='cinv:admin')])
         await q.edit_message_text(text,reply_markup=InlineKeyboardMarkup(buttons+[back])); return
     direct = [InlineKeyboardButton('🔗 مسابقة دعوات القناة',callback_data='cinv:home')]
     if not row:
@@ -7668,7 +7716,7 @@ def main():
     )
 
     application.run_polling(
-        drop_pending_updates=True,
+        drop_pending_updates=not channel_invite_keep_pending(),
         allowed_updates=[Update.MESSAGE, Update.EDITED_MESSAGE, Update.CHANNEL_POST, Update.EDITED_CHANNEL_POST,
                          Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER, Update.CHAT_MEMBER],
     )
