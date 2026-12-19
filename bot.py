@@ -2598,6 +2598,10 @@ def get_game_keyboard(
             url=f"{ORDER_URL}?text={quote(draft, safe='')}"
         )
     ])
+    if title and CopyTextButton is not None:
+        buttons.insert(2, [
+            InlineKeyboardButton("📋 نسخ سؤال السعر", copy_text=CopyTextButton(draft))
+        ])
 
     # زر التنبيه يظهر فقط للألعاب العادية غير المخفضة.
     # DLC / Add-On / Expansion لا يظهر لها زر التنبيه.
