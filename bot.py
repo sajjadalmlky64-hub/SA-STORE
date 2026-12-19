@@ -4930,6 +4930,26 @@ SUBSCRIPTION_CATEGORIES = {
 }
 
 
+SUBSCRIPTIONS_MENU_TEXT = "🛒 اشتراكات SA STORE\nاختار اشتراك حتى تشوف المدد والأسعار."
+
+
+def subscriptions_menu_rows():
+    b = InlineKeyboardButton
+    xbox = [[b(SUBSCRIPTION_CATEGORIES[key], callback_data=f"gpass:{key}")] for key in GAME_PASS_PRODUCTS]
+    ps = [[b(SUBSCRIPTION_CATEGORIES[f"psplus:{key}"], callback_data=f"psplus:{key}")] for key in PS_PLUS_PLANS]
+    return xbox + ps + [
+        [b("📋 طلباتي", callback_data="gpord:mine")],
+        [b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")],
+    ]
+
+
+async def subscriptions_command(update, context):
+    message = update.effective_message
+    if not message or update.effective_chat.type != "private":
+        return
+    await message.reply_text(SUBSCRIPTIONS_MENU_TEXT, reply_markup=InlineKeyboardMarkup(subscriptions_menu_rows()))
+
+
 def subscription_offers(category=None, conn=None):
     from hashlib import sha256
     if conn is None:
@@ -6140,6 +6160,13 @@ async def button_handler(
         )
         return
 
+    if data == "subscriptions:all":
+        if query.message.chat.type != "private":
+            await query.answer("افتح البوت بالخاص.", show_alert=True)
+            return
+        await show_rental_order_menu(query, SUBSCRIPTIONS_MENU_TEXT, subscriptions_menu_rows())
+        return
+
     if data == "psplus_menu":
         await query.answer()
         await query.edit_message_text(
@@ -6176,7 +6203,8 @@ async def button_handler(
         await query.answer()
         await query.edit_message_text(message, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
             *subscription_checkout_buttons(offers),
-            [InlineKeyboardButton("⬅️ رجوع للاشتراكات", callback_data="psplus_menu")],
+            [InlineKeyboardButton("⬅️ رجوع لاشتراكات PlayStation", callback_data="psplus_menu")],
+            [InlineKeyboardButton("🛒 كل الاشتراكات", callback_data="subscriptions:all")],
         ]))
         return
 
@@ -6248,7 +6276,8 @@ async def button_handler(
                 lines.append("")
         lines.append("اختار المدة حتى تطلب الاشتراك من البوت:")
         buttons = subscription_checkout_buttons(offers)
-        buttons.append([InlineKeyboardButton("⬅️ رجوع للاشتراكات", callback_data="gpass_menu")])
+        buttons.append([InlineKeyboardButton("⬅️ رجوع لاشتراكات Game Pass", callback_data="gpass_menu")])
+        buttons.append([InlineKeyboardButton("🛒 كل الاشتراكات", callback_data="subscriptions:all")])
         await query.answer()
         await query.edit_message_text(
             "\n".join(lines).strip(), parse_mode="HTML",
@@ -7336,6 +7365,7 @@ def main():
     application.add_handler(MessageHandler(filters.ALL, audience_track), group=-3)
     application.add_handler(CallbackQueryHandler(audience_track), group=-3)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, store_admin_text_inputs), group=-4)
+    application.add_handler(CommandHandler("subs", subscriptions_command))
     application.add_handler(CommandHandler("payment_methods", payment_admin_command))
     application.add_handler(CommandHandler(["supplier_forward_on", "supplier_forward_off"], supplier_forward_control))
     application.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, catalog_input), group=-2)
