@@ -5879,8 +5879,11 @@ async def pubg_topup_callback(query, context, data):
             await show_rental_order_menu(query, "📱 شحن ألعاب الموبايل", rows)
         elif data == "pubg:clash-info":
             await show_rental_order_menu(
-                query, "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nالطلب غير متاح حاليا.",
-                [[b("⬅️ رجوع", callback_data="pubg:menu")]],
+                query,
+                "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nالطلب غير متاح حاليا.\n"
+                "التواصل للاستفسار العام فقط. لا ترسل رموز تسجيل الدخول.",
+                [[b("💬 تواصل معي", url=ORDER_URL)],
+                 [b("⬅️ رجوع", callback_data="pubg:menu")]],
             )
         else:
             game = "ludo" if data == "pubg:packs:ludo" else "pubg"
