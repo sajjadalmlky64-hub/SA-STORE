@@ -5880,8 +5880,7 @@ async def pubg_topup_callback(query, context, data):
         elif data == "pubg:clash-info":
             await show_rental_order_menu(
                 query,
-                "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nالطلب غير متاح حاليا.\n"
-                "التواصل للاستفسار العام فقط. لا ترسل رموز تسجيل الدخول.",
+                "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nللطلب: تواصل معي",
                 [[b("💬 تواصل معي", url=ORDER_URL)],
                  [b("⬅️ رجوع", callback_data="pubg:menu")]],
             )
