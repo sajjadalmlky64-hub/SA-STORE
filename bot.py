@@ -5390,6 +5390,8 @@ def subscription_order_ref(oid, plan):
         return f"UC-{oid}"
     if plan == LUDO_TOPUP_PLAN:
         return f"LD-{oid}"
+    if plan == FREE_FIRE_TOPUP_PLAN:
+        return f"FF-{oid}"
     if plan == PS_TURKISH_CARD_PLAN:
         return f"TR-{oid}"
     if plan == XBOX_TURKISH_CARD_PLAN:
@@ -5823,11 +5825,20 @@ PUBG_TOPUP_PLAN = "شحن ببجي موبايل"
 PUBG_TOPUP_PACKS = {48: 1000, 96: 2000, 144: 4000, 248: 6000, 500: 13000, 852: 21000}
 LUDO_TOPUP_PLAN = "شحن يلا لودو"
 LUDO_TOPUP_PACKS = {410: 1000, 830: 3000, 2320: 7000, 5150: 15000, 13580: 38000, 27640: 76000, 55800: 152000, 168860: 456000, 283460: 760000}
+FREE_FIRE_TOPUP_PLAN = "شحن فري فاير"
+FREE_FIRE_TOPUP_PACKS = {100: 1000, 210: 3000, 310: 4000, 530: 7000, 1080: 15000, 2200: 30000}
 MOBILE_TOPUP_CATALOG = {
     "pubg": (PUBG_TOPUP_PLAN, "ببجي موبايل", "شدة", PUBG_TOPUP_PACKS),
     "ludo": (LUDO_TOPUP_PLAN, "يلا لودو", "جوهرة", LUDO_TOPUP_PACKS),
+    "freefire": (FREE_FIRE_TOPUP_PLAN, "فري فاير", "جوهرة", FREE_FIRE_TOPUP_PACKS),
 }
 MOBILE_TOPUP_PLANS = {config[0] for config in MOBILE_TOPUP_CATALOG.values()}
+MOBILE_TOPUP_ROUTES = {f"pubg:packs{'' if game == 'pubg' else ':' + game}": game
+                       for game in MOBILE_TOPUP_CATALOG}
+
+
+def mobile_topup_suffix(game):
+    return "" if game == "pubg" else f":{game}"
 
 
 def mobile_pack_label(game, pack):
@@ -6032,12 +6043,13 @@ async def pubg_topup_callback(query, context, data):
         await query.answer("افتح البوت بالخاص حتى تطلب الشحن.", show_alert=True)
         return
     b = InlineKeyboardButton
-    if data in ("pubg:menu", "pubg:packs", "pubg:packs:ludo", "pubg:clash-info"):
+    if data in MOBILE_TOPUP_ROUTES or data in ("pubg:menu", "pubg:clash-info"):
         context.user_data.pop("pubg_input", None)
         context.user_data.pop("pubg_confirmation", None)
         if data == "pubg:menu":
             rows = [[b("🎮 ببجي موبايل", callback_data="pubg:packs")],
                     [b("💎 يلا لودو", callback_data="pubg:packs:ludo")],
+                    [b("🔥 فري فاير", callback_data="pubg:packs:freefire")],
                     [b("🏰 كلاش أوف كلانس", callback_data="pubg:clash-info")],
                     [b("📋 طلباتي", callback_data="gpord:mine")]]
             if ADMIN_CHAT_ID and str(query.from_user.id) == str(ADMIN_CHAT_ID):
@@ -6052,18 +6064,21 @@ async def pubg_topup_callback(query, context, data):
                  [b("⬅️ رجوع", callback_data="pubg:menu")]],
             )
         else:
-            game = "ludo" if data == "pubg:packs:ludo" else "pubg"
+            game = MOBILE_TOPUP_ROUTES[data]
             _, label, _, packs = MOBILE_TOPUP_CATALOG[game]
-            suffix = ":ludo" if game == "ludo" else ""
+            suffix = mobile_topup_suffix(game)
             rows = [[b(f"{mobile_pack_label(game, pack)} • {price:,} دينار", callback_data=f"pubg:pick:{pack}:{price}{suffix}")]
                     for pack, price in packs.items()]
             rows.append([b("⬅️ رجوع", callback_data="pubg:menu")])
             await show_rental_order_menu(query, f"🎮 شحن {label}\nاختار الباقة:", rows)
         return
     if data.startswith("pubg:pick:"):
-        game = "ludo" if data.endswith(":ludo") else "pubg"
+        game = data.rsplit(":", 1)[-1] if data.count(":") == 4 else "pubg"
+        if game not in MOBILE_TOPUP_CATALOG:
+            await query.answer("اختار الباقة من قائمة الشحن.", show_alert=True)
+            return
         _, label, _, packs = MOBILE_TOPUP_CATALOG[game]
-        suffix = ":ludo" if game == "ludo" else ""
+        suffix = mobile_topup_suffix(game)
         selected = next(((pack, price) for pack, price in packs.items()
                          if data == f"pubg:pick:{pack}:{price}{suffix}"), None)
         if not selected:
@@ -6119,7 +6134,7 @@ async def pubg_player_input(update, context):
     context.user_data.pop("pubg_input", None)
     context.user_data["pubg_confirmation"] = (nonce, pack, price, player_id, time.monotonic() + 600, game)
     b = InlineKeyboardButton
-    suffix = ":ludo" if game == "ludo" else ""
+    suffix = mobile_topup_suffix(game)
     await update.message.reply_text(
         f"🎮 {label}: {mobile_pack_label(game, pack)}\nالسعر: {price:,} دينار\nآيدي اللاعب: {player_id}\nتأكد من الآيدي قبل الدفع.",
         reply_markup=InlineKeyboardMarkup([
@@ -6407,9 +6422,10 @@ async def payment_method_callback(query, context, data):
         subtotal = f"السعر الأساسي: {order[1]:,} دينار\nفرق طريقة الدفع: {amount - order[1]:,}\nتحوّل: {amount:,} رصيد آسيا"
     else:
         subtotal = f"المبلغ المطلوب: {amount:,} دينار"
-    ludo_info = f"💎 باقة يلا لودو: {html.escape(order[2])}\n" if kind == "gp" and order[0] == LUDO_TOPUP_PLAN else ""
+    diamond_game = {LUDO_TOPUP_PLAN: "يلا لودو", FREE_FIRE_TOPUP_PLAN: "فري فاير"}.get(order[0]) if kind == "gp" else None
+    diamond_info = f"💎 باقة {diamond_game}: {html.escape(order[2])}\n" if diamond_game else ""
     await query.message.reply_text(
-        f"{ludo_info}💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"{diamond_info}💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "<b>1.</b> انسخ رقم التحويل وحوّل المبلغ.\n"
         "<b>2.</b> اضغط «أرسل إثبات الدفع» ودز صورة التحويل.",
         parse_mode="HTML",
@@ -6465,9 +6481,10 @@ async def payment_proof_prompt(query, context, data):
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
     amount = payment_method_amount(kind, order_id, key, order[1])
     unit = "رصيد آسيا" if amount != order[1] else "دينار"
-    ludo_info = f"💎 باقة يلا لودو: {order[2]}\n" if kind == "gp" and order[0] == LUDO_TOPUP_PLAN else ""
+    diamond_game = {LUDO_TOPUP_PLAN: "يلا لودو", FREE_FIRE_TOPUP_PLAN: "فري فاير"}.get(order[0]) if kind == "gp" else None
+    diamond_info = f"💎 باقة {diamond_game}: {order[2]}\n" if diamond_game else ""
     prompt = await query.message.reply_text(
-        f"{ludo_info}📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
+        f"{diamond_info}📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
         reply_markup=ForceReply(),
     )
     context.user_data["payment_proof_input"] = (kind, order_id, prompt.message_id, label, key, time.monotonic() + 600)
