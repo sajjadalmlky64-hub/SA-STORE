@@ -6,6 +6,9 @@ import math
 import asyncio
 import difflib
 import sqlite3
+import base64
+import json
+from contextlib import closing
 import tempfile
 import requests
 
@@ -5861,6 +5864,169 @@ def create_mobile_topup_order(uid, game, pack, price, player_id):
         return oid
 
 
+
+CLASH_SKIN_HEROES = {
+    "rc": "البطلة الملكية", "aq": "الملكة الرامية", "bk": "الملك البربري",
+    "gw": "الحارس الكبير", "mp": "أمير المينيون",
+}
+CLASH_SKIN_SEED = (
+    ("explorer", "البطلة المستكشفة"), ("journey", "البطلة الرحالة"),
+    ("cursed", "البطلة الملعونة"), ("yeti", "بطلة اليتي"),
+)
+
+
+def clash_skin_db():
+    c = sqlite3.connect(DB_FILE)
+    try:
+        c.execute("""CREATE TABLE IF NOT EXISTS clash_skins (
+            id INTEGER PRIMARY KEY, seed_key TEXT UNIQUE, hero TEXT NOT NULL,
+            title TEXT NOT NULL, price INTEGER NOT NULL, image_id TEXT,
+            orderable INTEGER NOT NULL DEFAULT 0, UNIQUE(hero, title)
+        )""")
+        c.executemany("""INSERT OR IGNORE INTO clash_skins(seed_key,hero,title,price)
+                         VALUES(?,'rc',?,5000)""", CLASH_SKIN_SEED)
+        c.commit()
+    except Exception:
+        c.close()
+        raise
+    return c
+
+
+async def clash_skin_callback(query, context, data):
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالخاص.", show_alert=True)
+        return
+    owner = bool(ADMIN_CHAT_ID and str(query.from_user.id) == str(ADMIN_CHAT_ID))
+    action, value = (data.split(":")[1:] + [""])[:2]
+    b = InlineKeyboardButton
+    if action == "home":
+        with closing(clash_skin_db()) as c:
+            available = {row[0] for row in c.execute("SELECT DISTINCT hero FROM clash_skins")}
+        rows = [[b(label, callback_data=f"cskin:list:{hero}")]
+                for hero, label in CLASH_SKIN_HEROES.items() if hero in available or owner]
+        rows.append([b("⬅️ رجوع", callback_data="pubg:clash-info")])
+        await show_rental_order_menu(query, "🎨 سكنات الأبطال\nاختار البطل:", rows)
+        return
+    if action == "list":
+        hero, _, raw_page = value.partition("-")
+        if hero not in CLASH_SKIN_HEROES or (raw_page and not re.fullmatch(r"[0-9]{1,6}", raw_page)):
+            await query.answer("خيار غير متاح.", show_alert=True)
+            return
+        page = int(raw_page or 0)
+        with closing(clash_skin_db()) as c:
+            records = c.execute("SELECT id,title,price FROM clash_skins WHERE hero=? ORDER BY id LIMIT 9 OFFSET ?",
+                                (hero, page * 8)).fetchall()
+        rows = [[b(f"{title} • {price:,} دينار", callback_data=f"cskin:view:{sid}")]
+                for sid, title, price in records[:8]]
+        nav = []
+        if page > 0:
+            nav.append(b("السابق", callback_data=f"cskin:list:{hero}-{page-1}"))
+        if len(records) > 8:
+            nav.append(b("التالي", callback_data=f"cskin:list:{hero}-{page+1}"))
+        if nav:
+            rows.append(nav)
+        if owner:
+            rows.append([b("➕ إضافة سكن", callback_data=f"cskin:add:{hero}")])
+        rows.append([b("⬅️ الأبطال", callback_data="cskin:home")])
+        await show_rental_order_menu(query, f"🎨 {CLASH_SKIN_HEROES[hero]}" +
+                                     ("" if records else "\nماكو سكنات هنا حاليا."), rows)
+        return
+    if action == "add" and owner and value in CLASH_SKIN_HEROES:
+        prompt_hero, prompt_id = value, None
+    elif action in ("view", "edit", "toggle") and re.fullmatch(r"[0-9]{1,12}", value):
+        if action != "view" and not owner:
+            await query.answer("غير مصرح.", show_alert=True)
+            return
+        sid = int(value)
+        with closing(clash_skin_db()) as c, c:
+            record = c.execute("SELECT hero,title,price,image_id,seed_key,orderable FROM clash_skins WHERE id=?",
+                               (sid,)).fetchone()
+            if record and action == "toggle":
+                c.execute("UPDATE clash_skins SET orderable=? WHERE id=?", (int(not record[-1]), sid))
+                record = (*record[:-1], int(not record[-1]))
+        if not record:
+            await query.answer("السكن مو موجود.", show_alert=True)
+            return
+        hero, title, price, photo, seed, orderable = record
+        if action == "edit":
+            prompt_hero, prompt_id = hero, sid
+        else:
+            rows = []
+            caption = f"🎨 {title}\n{CLASH_SKIN_HEROES[hero]}\nالسعر: {price:,} دينار"
+            if orderable:
+                caption += "\nللطلب بالآيدي: تواصل معي"
+                rows.append([b("💬 تواصل معي", url=ORDER_URL)])
+            else:
+                caption += "\nالطلب غير مفتوح حاليا."
+            if owner:
+                rows.append([b("✏️ تعديل السكن", callback_data=f"cskin:edit:{sid}")])
+                rows.append([b("إيقاف الطلب" if orderable else "تفعيل الطلب بعد تأكيد الشحن بالآيدي",
+                               callback_data=f"cskin:toggle:{sid}")])
+            rows.append([b("⬅️ رجوع للسكنات", callback_data=f"cskin:list:{hero}")])
+            if action == "toggle" and query.message.photo:
+                await query.answer("تم تحديث حالة الطلب.")
+                await query.edit_message_caption(caption, reply_markup=InlineKeyboardMarkup(rows))
+                return
+            if photo is None and seed:
+                assets_path = os.path.join(os.path.dirname(__file__), "clash_skin_photos.json")
+                with open(assets_path, encoding="utf-8") as f:
+                    photo = base64.b64decode(json.load(f)[seed], validate=True)
+            if photo:
+                await query.answer()
+                await query.message.reply_photo(photo=photo, caption=caption, reply_markup=InlineKeyboardMarkup(rows))
+            else:
+                await show_rental_order_menu(query, caption, rows)
+            return
+    else:
+        await query.answer("خيار غير متاح.", show_alert=True)
+        return
+
+    await query.answer()
+    prompt = await query.message.reply_text(
+        "رد على هالرسالة بصورة السكن، واكتب بتعليق الصورة:\nاسم السكن | 5000",
+        reply_markup=ForceReply(selective=True),
+    )
+    context.user_data["clash_skin_input"] = (prompt.message_id, prompt_hero, prompt_id, time.monotonic())
+
+
+async def clash_skin_photo_input(update, context):
+    pending = context.user_data.get("clash_skin_input")
+    if (not pending or not ADMIN_CHAT_ID or
+            str(update.effective_user.id) != str(ADMIN_CHAT_ID)):
+        return False
+    msg = update.effective_message
+    prompt, hero, sid, started = pending
+    if not is_reply_to_rental_prompt(msg, prompt):
+        return False
+    if time.monotonic() - started > 600:
+        context.user_data.pop("clash_skin_input", None)
+        await msg.reply_text("انتهى وقت التعديل. افتح إدارة السكن مرة ثانية.")
+        return True
+    name, sep, value = (msg.caption or "").rpartition("|")
+    name, value = name.strip(), value.strip().replace(",", "").replace("٬", "")
+    if (not sep or not 1 <= len(name) <= 58 or "|" in name or not name.isprintable()
+            or not re.fullmatch(r"[0-9٠-٩۰-۹]{1,8}", value)
+            or not 1000 <= int(value) <= 10000000 or int(value) % 1000):
+        await msg.reply_text("رد على الرسالة الأصلية بصورة، واكتب بالتعليق: اسم السكن | 5000")
+        return True
+    try:
+        with closing(clash_skin_db()) as c, c:
+            if sid is None:
+                sid = c.execute("INSERT INTO clash_skins(hero,title,price,image_id) VALUES(?,?,?,?)",
+                                (hero, name, int(value), msg.photo[-1].file_id)).lastrowid
+            else:
+                c.execute("UPDATE clash_skins SET title=?,price=?,image_id=?,orderable=0 WHERE id=? AND hero=?",
+                          (name, int(value), msg.photo[-1].file_id, sid, hero))
+    except sqlite3.IntegrityError:
+        await msg.reply_text("هالاسم موجود لهذا البطل. استخدم اسم ثاني.")
+        return True
+    context.user_data.pop("clash_skin_input", None)
+    await msg.reply_text("انحفظ السكن. تقدر تفتح الطلب بعد ما تتأكد من الشحن بالآيدي.",
+                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                             "عرض السكن", callback_data=f"cskin:view:{sid}")]]))
+    return True
+
+
 async def pubg_topup_callback(query, context, data):
     if query.message.chat.type != "private":
         await query.answer("افتح البوت بالخاص حتى تطلب الشحن.", show_alert=True)
@@ -5881,7 +6047,8 @@ async def pubg_topup_callback(query, context, data):
             await show_rental_order_menu(
                 query,
                 "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nللطلب: تواصل معي",
-                [[b("💬 تواصل معي", url=ORDER_URL)],
+                [[b("🎨 سكنات الأبطال", callback_data="cskin:home")],
+                 [b("💬 تواصل معي", url=ORDER_URL)],
                  [b("⬅️ رجوع", callback_data="pubg:menu")]],
             )
         else:
@@ -6368,6 +6535,7 @@ async def submit_payment_proof(update, context):
 
 async def rental_photo(update, context):
     if update.effective_chat.type != 'private': return
+    if await clash_skin_photo_input(update, context): return
     if await submit_payment_proof(update, context): return
     uid=update.effective_user.id
     with sqlite3.connect(DB_FILE) as c:
@@ -6593,6 +6761,10 @@ async def button_handler(
         return
 
     data = query.data or ""
+    context.user_data.pop("clash_skin_input", None)
+    if data.startswith("cskin:"):
+        await clash_skin_callback(query, context, data)
+        return
     context.user_data.pop("steam_catalog_input", None)
     if not data.startswith("subdeliver:"):
         context.user_data.pop("subscription_delivery_input", None)
