@@ -5384,7 +5384,7 @@ def sale_order_status(plan, state):
 
 def subscription_order_ref(oid, plan):
     if plan == PUBG_TOPUP_PLAN:
-        return f"UC-{oid}"
+        return f"#{oid}"
     if plan == PS_TURKISH_CARD_PLAN:
         return f"TR-{oid}"
     if plan == XBOX_TURKISH_CARD_PLAN:
@@ -6159,10 +6159,12 @@ async def game_pass_payment_proof(update, context, oid):
             ADMIN_CHAT_ID, photo, caption=game_pass_order_details(order, True),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مراجعة الطلب", callback_data=f"gpord:review:{oid}")]]),
         )
-        response = f"وصل إثبات طلب {ref} للإدارة. انتظر مراجعة الدفع."
+        response = (f"وصل إثبات الدفع للإدارة.\n🎮 الباقة: {order[3]}\n🧾 رقم طلب الشحن: {ref}\nانتظر مراجعة الدفع."
+                    if order[2] == PUBG_TOPUP_PLAN else f"وصل إثبات طلب {ref} للإدارة. انتظر مراجعة الدفع.")
     except Exception as e:
         print("GAME PASS PROOF NOTIFICATION:", type(e).__name__, flush=True)
-        response = f"انحفظ إثبات طلب {ref} بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب."
+        response = (f"انحفظ إثبات الدفع بقائمة المراجعة.\n🎮 الباقة: {order[3]}\n🧾 رقم طلب الشحن: {ref}"
+                    if order[2] == PUBG_TOPUP_PLAN else f"انحفظ إثبات طلب {ref} بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب.")
     await update.message.reply_text(response, reply_markup=InlineKeyboardMarkup(
         [[InlineKeyboardButton("📋 تفاصيل طلبي", callback_data=f"gpord:view:{oid}")]]
     ))
@@ -6208,8 +6210,12 @@ async def payment_method_callback(query, context, data):
         subtotal = f"السعر الأساسي: {order[1]:,} دينار\nفرق طريقة الدفع: {amount - order[1]:,}\nتحوّل: {amount:,} رصيد آسيا"
     else:
         subtotal = f"المبلغ المطلوب: {amount:,} دينار"
+    if kind == "gp" and order[0] == PUBG_TOPUP_PLAN:
+        heading = f"🎮 الباقة: {html.escape(order[2])}\n💰 المبلغ: {amount:,} دينار\n🧾 رقم طلب الشحن: {order_ref}\n💳 {html.escape(label)}"
+    else:
+        heading = f"💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}"
     await query.message.reply_text(
-        f"💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"{heading}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "<b>1.</b> انسخ رقم التحويل وحوّل المبلغ.\n"
         "<b>2.</b> اضغط «أرسل إثبات الدفع» ودز صورة التحويل.",
         parse_mode="HTML",
@@ -6220,7 +6226,7 @@ async def payment_method_callback(query, context, data):
 def pending_payment_order(kind, order_id, uid):
     if kind == "gp":
         order = game_pass_order_get(order_id, uid)
-        return (order[2], order[4]) if order and order[5] == "awaiting_payment" else None
+        return (order[2], order[4], order[3]) if order and order[5] == "awaiting_payment" else None
     if kind not in ('cp', 'lo'):
         return None
     sql = (
@@ -6265,8 +6271,12 @@ async def payment_proof_prompt(query, context, data):
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
     amount = payment_method_amount(kind, order_id, key, order[1])
     unit = "رصيد آسيا" if amount != order[1] else "دينار"
+    if kind == "gp" and order[0] == PUBG_TOPUP_PLAN:
+        heading = f"🎮 الباقة: {order[2]}\n💰 المبلغ: {amount:,} دينار\n🧾 رقم طلب الشحن: {order_ref}"
+    else:
+        heading = f"📸 طلب {order_ref} | {amount:,} {unit}"
     prompt = await query.message.reply_text(
-        f"📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
+        f"{heading}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
         reply_markup=ForceReply(),
     )
     context.user_data["payment_proof_input"] = (kind, order_id, prompt.message_id, label, key, time.monotonic() + 600)
