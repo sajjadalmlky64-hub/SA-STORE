@@ -5851,15 +5851,21 @@ async def pubg_topup_callback(query, context, data):
         await query.answer("افتح البوت بالخاص حتى تطلب الشحن.", show_alert=True)
         return
     b = InlineKeyboardButton
-    if data in ("pubg:menu", "pubg:packs"):
+    if data in ("pubg:menu", "pubg:packs", "pubg:clash-info"):
         context.user_data.pop("pubg_input", None)
         context.user_data.pop("pubg_confirmation", None)
         if data == "pubg:menu":
             rows = [[b("🎮 ببجي موبايل", callback_data="pubg:packs")],
+                    [b("🏰 كلاش أوف كلانس", callback_data="pubg:clash-info")],
                     [b("📋 طلباتي", callback_data="gpord:mine")]]
             if ADMIN_CHAT_ID and str(query.from_user.id) == str(ADMIN_CHAT_ID):
                 rows.append([b("⚙️ إدارة طلبات الشحن والمشتريات", callback_data="gpord:admin")])
             await show_rental_order_menu(query, "📱 شحن ألعاب الموبايل", rows)
+        elif data == "pubg:clash-info":
+            await show_rental_order_menu(
+                query, "🏰 كلاش أوف كلانس\n🏆 Gold Pass: 5,000 دينار\nالطلب غير متاح حاليا.",
+                [[b("⬅️ رجوع", callback_data="pubg:menu")]],
+            )
         else:
             rows = [[b(f"{pack} شدة • {price:,} دينار", callback_data=f"pubg:pick:{pack}:{price}")]
                     for pack, price in PUBG_TOPUP_PACKS.items()]
