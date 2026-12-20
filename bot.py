@@ -5371,13 +5371,13 @@ def subscription_offers(category=None, conn=None):
 
 
 def sale_preparation_text(plan):
-    if plan == PUBG_TOPUP_PLAN:
-        return "راح تشحن الإدارة الشدات على آيدي اللاعب المسجل بالطلب."
+    if plan in MOBILE_TOPUP_PLANS:
+        return "راح تشحن الإدارة الباقة على آيدي اللاعب المسجل بالطلب."
     return "تجهيز بطاقتك ياخذ تقريباً 30 دقيقة." if is_store_card(plan) else GAME_PASS_PREP_TIME
 
 
 def sale_order_status(plan, state):
-    if plan == PUBG_TOPUP_PLAN:
+    if plan in MOBILE_TOPUP_PLANS:
         return {"preparing": "جاري الشحن", "delivered": "تم الشحن"}.get(state, GAME_PASS_ORDER_STATUS[state])
     return "جاري تجهيز البطاقة" if is_store_card(plan) and state == "preparing" else GAME_PASS_ORDER_STATUS[state]
 
@@ -5385,6 +5385,8 @@ def sale_order_status(plan, state):
 def subscription_order_ref(oid, plan):
     if plan == PUBG_TOPUP_PLAN:
         return f"UC-{oid}"
+    if plan == LUDO_TOPUP_PLAN:
+        return f"LD-{oid}"
     if plan == PS_TURKISH_CARD_PLAN:
         return f"TR-{oid}"
     if plan == XBOX_TURKISH_CARD_PLAN:
@@ -5534,7 +5536,7 @@ async def subscription_delivery_callback(query, context):
             return
         oid = int(raw_id)
         order = game_pass_order_get(oid)
-        if not order or order[2] == PUBG_TOPUP_PLAN or order[5] != "preparing" or rev != str(order[8]) or subscription_delivery_state(oid):
+        if not order or order[2] in MOBILE_TOPUP_PLANS or order[5] != "preparing" or rev != str(order[8]) or subscription_delivery_state(oid):
             await query.answer("ما تگدر ترسل لهذا الطلب هسه. افتح تفاصيله من جديد.", show_alert=True)
             return
         context.user_data.pop("subscription_delivery_confirm", None)
@@ -5647,7 +5649,7 @@ async def subscription_delivery_input(update, context):
 
 # Forward only explicitly approved, new catalog subscriptions to the tested group.
 def supplier_order_destination(connection, oid, plan, duration):
-    if plan == PUBG_TOPUP_PLAN:
+    if plan in MOBILE_TOPUP_PLANS:
         return None
     if os.getenv("SA_SUPPLIER_FORWARD_READY") != "1":
         return None
@@ -5739,7 +5741,7 @@ def supplier_forward_receipt_note(oid):
 
 def manual_supplier_order_text(order):
     oid, _, plan, duration, _, state, _, _, _ = order
-    if state != "preparing" or is_store_card(plan) or plan == PUBG_TOPUP_PLAN:
+    if state != "preparing" or is_store_card(plan) or plan in MOBILE_TOPUP_PLANS:
         return None
     with sqlite3.connect(DB_FILE) as c:
         allowed = any(
@@ -5771,12 +5773,12 @@ def game_pass_order_rows(order, admin=False):
             supplier_text = manual_supplier_order_text(order)
             if supplier_text and CopyTextButton is not None and len(supplier_text) <= 256:
                 rows.append([b("📋 نسخ نص الطلب", copy_text=CopyTextButton(supplier_text))])
-            if plan != PUBG_TOPUP_PLAN and not subscription_delivery_state(oid):
+            if plan not in MOBILE_TOPUP_PLANS and not subscription_delivery_state(oid):
                 send_label = "📨 أرسل الكود للزبون" if is_store_card(plan) else "📨 أرسل الاشتراك للزبون"
                 rows.append([b(send_label, callback_data=f"subdeliver:write:{oid}:{revision}")])
             rows.extend([
                 [b("💬 راسل الزبون", url=f"tg://user?id={uid}")],
-                [b("✅ تم الشحن" if plan == PUBG_TOPUP_PLAN else "📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
+                [b("✅ تم الشحن" if plan in MOBILE_TOPUP_PLANS else "📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
             ])
         rows.append([b("⬅️ رجوع للطلبات", callback_data="gpord:admin")])
     else:
@@ -5786,16 +5788,16 @@ def game_pass_order_rows(order, admin=False):
                 rows.append([b("إلغاء الطلب", callback_data=f"gpord:cancel:{oid}")])
         if state in ("preparing", "delivered"):
             from urllib.parse import quote
-            rows.append([b("💬 تواصل بخصوص الشحن" if plan == PUBG_TOPUP_PLAN else "💬 تواصل مع الإدارة للاستلام", url=ORDER_URL + "?text=" + quote(f"السلام عليكم، بخصوص طلب {subscription_order_ref(oid, plan)}"))])
+            rows.append([b("💬 تواصل بخصوص الشحن" if plan in MOBILE_TOPUP_PLANS else "💬 تواصل مع الإدارة للاستلام", url=ORDER_URL + "?text=" + quote(f"السلام عليكم، بخصوص طلب {subscription_order_ref(oid, plan)}"))])
         rows.append([b("⬅️ طلباتي", callback_data="gpord:mine")])
     return rows
 
 
 def game_pass_order_details(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
-    variant = "الباقة" if plan == PUBG_TOPUP_PLAN else "فئة البطاقة" if is_store_card(plan) else "المدة"
+    variant = "الباقة" if plan in MOBILE_TOPUP_PLANS else "فئة البطاقة" if is_store_card(plan) else "المدة"
     text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\n{variant}: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {sale_order_status(plan, state)}"
-    if plan == PUBG_TOPUP_PLAN:
+    if plan in MOBILE_TOPUP_PLANS:
         text += f"\nآيدي اللاعب: {pubg_order_player(oid) or 'غير مسجل'}"
     if admin and method:
         text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
@@ -5816,6 +5818,18 @@ def game_pass_order_details(order, admin=False):
 
 PUBG_TOPUP_PLAN = "شحن ببجي موبايل"
 PUBG_TOPUP_PACKS = {48: 1000, 96: 2000, 144: 4000, 248: 6000, 500: 13000, 852: 21000}
+LUDO_TOPUP_PLAN = "شحن يلا لودو"
+LUDO_TOPUP_PACKS = {410: 1000, 830: 3000, 2320: 7000, 5150: 15000, 13580: 38000, 27640: 76000, 55800: 152000, 168860: 456000, 283460: 760000}
+MOBILE_TOPUP_CATALOG = {
+    "pubg": (PUBG_TOPUP_PLAN, "ببجي موبايل", "شدة", PUBG_TOPUP_PACKS),
+    "ludo": (LUDO_TOPUP_PLAN, "يلا لودو", "جوهرة", LUDO_TOPUP_PACKS),
+}
+MOBILE_TOPUP_PLANS = {config[0] for config in MOBILE_TOPUP_CATALOG.values()}
+
+
+def mobile_pack_label(game, pack):
+    unit = MOBILE_TOPUP_CATALOG[game][2]
+    return f"{pack:,} {unit}"
 
 
 def pubg_order_player(oid):
@@ -5824,23 +5838,24 @@ def pubg_order_player(oid):
     return row[0] if row else None
 
 
-def create_pubg_order(uid, pack, price, player_id):
-    duration = f"{pack} شدة"
-    if PUBG_TOPUP_PACKS.get(pack) != price or not re.fullmatch(r"[0-9]{5,20}", player_id):
-        raise ValueError("invalid PUBG order")
+def create_mobile_topup_order(uid, game, pack, price, player_id):
+    plan, _, _, packs = MOBILE_TOPUP_CATALOG[game]
+    duration = mobile_pack_label(game, pack)
+    if packs.get(pack) != price or not re.fullmatch(r"[0-9]{5,20}", player_id):
+        raise ValueError("invalid mobile top-up order")
     with sqlite3.connect(DB_FILE) as c:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute(
             "SELECT o.id FROM game_pass_orders o JOIN pubg_topup_players p ON p.order_id=o.id "
             "WHERE o.uid=? AND o.plan=? AND o.duration=? AND o.price=? AND p.player_id=? "
             "AND o.state IN ('awaiting_payment','review','preparing') ORDER BY o.id DESC LIMIT 1",
-            (uid, PUBG_TOPUP_PLAN, duration, price, player_id),
+            (uid, plan, duration, price, player_id),
         ).fetchone()
         if row:
             return row[0]
         oid = c.execute(
             "INSERT INTO game_pass_orders(uid,plan,duration,price,state) VALUES(?,?,?,?,'awaiting_payment')",
-            (uid, PUBG_TOPUP_PLAN, duration, price),
+            (uid, plan, duration, price),
         ).lastrowid
         c.execute("INSERT INTO pubg_topup_players(order_id,player_id) VALUES(?,?)", (oid, player_id))
         return oid
@@ -5851,11 +5866,12 @@ async def pubg_topup_callback(query, context, data):
         await query.answer("افتح البوت بالخاص حتى تطلب الشحن.", show_alert=True)
         return
     b = InlineKeyboardButton
-    if data in ("pubg:menu", "pubg:packs", "pubg:clash-info"):
+    if data in ("pubg:menu", "pubg:packs", "pubg:packs:ludo", "pubg:clash-info"):
         context.user_data.pop("pubg_input", None)
         context.user_data.pop("pubg_confirmation", None)
         if data == "pubg:menu":
             rows = [[b("🎮 ببجي موبايل", callback_data="pubg:packs")],
+                    [b("💎 يلا لودو", callback_data="pubg:packs:ludo")],
                     [b("🏰 كلاش أوف كلانس", callback_data="pubg:clash-info")],
                     [b("📋 طلباتي", callback_data="gpord:mine")]]
             if ADMIN_CHAT_ID and str(query.from_user.id) == str(ADMIN_CHAT_ID):
@@ -5867,14 +5883,20 @@ async def pubg_topup_callback(query, context, data):
                 [[b("⬅️ رجوع", callback_data="pubg:menu")]],
             )
         else:
-            rows = [[b(f"{pack} شدة • {price:,} دينار", callback_data=f"pubg:pick:{pack}:{price}")]
-                    for pack, price in PUBG_TOPUP_PACKS.items()]
+            game = "ludo" if data == "pubg:packs:ludo" else "pubg"
+            _, label, _, packs = MOBILE_TOPUP_CATALOG[game]
+            suffix = ":ludo" if game == "ludo" else ""
+            rows = [[b(f"{mobile_pack_label(game, pack)} • {price:,} دينار", callback_data=f"pubg:pick:{pack}:{price}{suffix}")]
+                    for pack, price in packs.items()]
             rows.append([b("⬅️ رجوع", callback_data="pubg:menu")])
-            await show_rental_order_menu(query, "🎮 شحن ببجي موبايل\nاختار باقة الشدات:", rows)
+            await show_rental_order_menu(query, f"🎮 شحن {label}\nاختار الباقة:", rows)
         return
     if data.startswith("pubg:pick:"):
-        selected = next(((pack, price) for pack, price in PUBG_TOPUP_PACKS.items()
-                         if data == f"pubg:pick:{pack}:{price}"), None)
+        game = "ludo" if data.endswith(":ludo") else "pubg"
+        _, label, _, packs = MOBILE_TOPUP_CATALOG[game]
+        suffix = ":ludo" if game == "ludo" else ""
+        selected = next(((pack, price) for pack, price in packs.items()
+                         if data == f"pubg:pick:{pack}:{price}{suffix}"), None)
         if not selected:
             await query.answer("الباقة تغيّرت. افتح قائمة الشحن من جديد.", show_alert=True)
             return
@@ -5883,10 +5905,10 @@ async def pubg_topup_callback(query, context, data):
         await query.answer()
         pack, price = selected
         prompt = await query.message.reply_text(
-            f"🎮 {pack} شدة • {price:,} دينار\nرد على هالرسالة بآيدي اللاعب الرقمي فقط. لا تدز كلمة سر.",
+            f"🎮 {label}: {mobile_pack_label(game, pack)} • {price:,} دينار\nرد على هالرسالة بآيدي اللاعب الرقمي فقط. لا تدز كلمة سر.",
             reply_markup=ForceReply(),
         )
-        context.user_data["pubg_input"] = (pack, price, prompt.message_id, time.monotonic() + 600)
+        context.user_data["pubg_input"] = (pack, price, prompt.message_id, time.monotonic() + 600, game)
         return
     if data.startswith("pubg:confirm:"):
         pending = context.user_data.get("pubg_confirmation")
@@ -5896,11 +5918,11 @@ async def pubg_topup_callback(query, context, data):
         if not ADMIN_CHAT_ID or not any(key != "asia" for key in configured_rental_payments()):
             await query.answer("الدفع مو متاح هسه. تواصل ويه الإدارة.", show_alert=True)
             return
-        _, pack, price, player_id, _ = pending
-        if PUBG_TOPUP_PACKS.get(pack) != price:
+        _, pack, price, player_id, _, game = pending
+        if MOBILE_TOPUP_CATALOG[game][3].get(pack) != price:
             await query.answer("سعر الباقة تغيّر. افتح القائمة من جديد.", show_alert=True)
             return
-        oid = create_pubg_order(query.from_user.id, pack, price, player_id)
+        oid = create_mobile_topup_order(query.from_user.id, game, pack, price, player_id)
         context.user_data.pop("pubg_confirmation", None)
         order = game_pass_order_get(oid, query.from_user.id)
         await show_rental_order_menu(query, game_pass_order_details(order), game_pass_order_rows(order))
@@ -5913,8 +5935,9 @@ async def pubg_player_input(update, context):
     if (not pending or update.effective_chat.type != "private"
             or not is_reply_to_rental_prompt(update.message, pending[2])):
         return
-    pack, price, _, deadline = pending
-    if time.monotonic() > deadline or PUBG_TOPUP_PACKS.get(pack) != price:
+    pack, price, _, deadline, game = pending
+    _, label, _, packs = MOBILE_TOPUP_CATALOG[game]
+    if time.monotonic() > deadline or packs.get(pack) != price:
         context.user_data.pop("pubg_input", None)
         await update.message.reply_text("انتهت مهلة كتابة الآيدي. اختار الباقة من جديد.")
         raise ApplicationHandlerStop
@@ -5925,14 +5948,15 @@ async def pubg_player_input(update, context):
     from secrets import token_urlsafe
     nonce = token_urlsafe(12)
     context.user_data.pop("pubg_input", None)
-    context.user_data["pubg_confirmation"] = (nonce, pack, price, player_id, time.monotonic() + 600)
+    context.user_data["pubg_confirmation"] = (nonce, pack, price, player_id, time.monotonic() + 600, game)
     b = InlineKeyboardButton
+    suffix = ":ludo" if game == "ludo" else ""
     await update.message.reply_text(
-        f"🎮 ببجي موبايل: {pack} شدة\nالسعر: {price:,} دينار\nآيدي اللاعب: {player_id}\nتأكد من الآيدي قبل الدفع.",
+        f"🎮 {label}: {mobile_pack_label(game, pack)}\nالسعر: {price:,} دينار\nآيدي اللاعب: {player_id}\nتأكد من الآيدي قبل الدفع.",
         reply_markup=InlineKeyboardMarkup([
             [b("✅ أكد الآيدي وكمل للدفع", callback_data=f"pubg:confirm:{nonce}")],
-            [b("✏️ عدل الآيدي", callback_data=f"pubg:pick:{pack}:{price}")],
-            [b("⬅️ رجوع", callback_data="pubg:packs")],
+            [b("✏️ عدل الآيدي", callback_data=f"pubg:pick:{pack}:{price}{suffix}")],
+            [b("⬅️ رجوع", callback_data=f"pubg:packs{suffix}")],
         ]),
     )
     raise ApplicationHandlerStop
@@ -6063,7 +6087,7 @@ async def game_pass_order_menu(query, context):
         await query.answer("الطلب مو متاح", show_alert=True)
         return
     ref = subscription_order_ref(oid, order[2])
-    is_pubg = order[2] == PUBG_TOPUP_PLAN
+    is_pubg = order[2] in MOBILE_TOPUP_PLANS
     item_label = "البطاقة" if is_store_card(order[2]) else "الاشتراك"
     if action in ("view", "review"):
         await show_rental_order_menu(query, game_pass_order_details(order, action == "review"), game_pass_order_rows(order, action == "review"))
@@ -6188,7 +6212,7 @@ async def payment_method_callback(query, context, data):
     uid = query.from_user.id
     order = pending_payment_order(kind, order_id, uid)
     method = configured_rental_payments().get(key)
-    if not order or not method or (kind == "gp" and order[0] == PUBG_TOPUP_PLAN and key == "asia"):
+    if not order or not method or (kind == "gp" and order[0] in MOBILE_TOPUP_PLANS and key == "asia"):
         await query.answer("الطلب أو طريقة الدفع مو متاحة حالياً", show_alert=True)
         return
     label, number = method
@@ -6214,8 +6238,9 @@ async def payment_method_callback(query, context, data):
         subtotal = f"السعر الأساسي: {order[1]:,} دينار\nفرق طريقة الدفع: {amount - order[1]:,}\nتحوّل: {amount:,} رصيد آسيا"
     else:
         subtotal = f"المبلغ المطلوب: {amount:,} دينار"
+    ludo_info = f"💎 باقة يلا لودو: {html.escape(order[2])}\n" if kind == "gp" and order[0] == LUDO_TOPUP_PLAN else ""
     await query.message.reply_text(
-        f"💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"{ludo_info}💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "<b>1.</b> انسخ رقم التحويل وحوّل المبلغ.\n"
         "<b>2.</b> اضغط «أرسل إثبات الدفع» ودز صورة التحويل.",
         parse_mode="HTML",
@@ -6226,7 +6251,7 @@ async def payment_method_callback(query, context, data):
 def pending_payment_order(kind, order_id, uid):
     if kind == "gp":
         order = game_pass_order_get(order_id, uid)
-        return (order[2], order[4]) if order and order[5] == "awaiting_payment" else None
+        return (order[2], order[4], order[3]) if order and order[5] == "awaiting_payment" else None
     if kind not in ('cp', 'lo'):
         return None
     sql = (
@@ -6255,8 +6280,8 @@ async def payment_proof_prompt(query, context, data):
         return
     chosen = chosen_payment_method(kind, order_id, uid)
     key = parts[3] if len(parts) == 4 else None
-    if kind == "gp" and order[0] == PUBG_TOPUP_PLAN and key == "asia":
-        await query.answer("رصيد آسيا غير متاح لشحن ببجي.", show_alert=True)
+    if kind == "gp" and order[0] in MOBILE_TOPUP_PLANS and key == "asia":
+        await query.answer("رصيد آسيا غير متاح لشحن ألعاب الموبايل.", show_alert=True)
         return
     if key is None and configured_rental_payments():
         _, rows = payment_checkout_options(kind, order_id)
@@ -6271,8 +6296,9 @@ async def payment_proof_prompt(query, context, data):
     order_ref = subscription_order_ref(order_id, order[0]) if kind == "gp" else f"#{order_id}"
     amount = payment_method_amount(kind, order_id, key, order[1])
     unit = "رصيد آسيا" if amount != order[1] else "دينار"
+    ludo_info = f"💎 باقة يلا لودو: {order[2]}\n" if kind == "gp" and order[0] == LUDO_TOPUP_PLAN else ""
     prompt = await query.message.reply_text(
-        f"📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
+        f"{ludo_info}📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
         reply_markup=ForceReply(),
     )
     context.user_data["payment_proof_input"] = (kind, order_id, prompt.message_id, label, key, time.monotonic() + 600)
