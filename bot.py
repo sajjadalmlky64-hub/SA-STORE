@@ -5566,7 +5566,7 @@ def sale_order_status(plan, state):
 
 def subscription_order_ref(oid, plan):
     if plan == PUBG_TOPUP_PLAN:
-        return f"UC-{oid}"
+        return f"#{oid}"
     if plan == LUDO_TOPUP_PLAN:
         return f"LD-{oid}"
     if plan == FREE_FIRE_TOPUP_PLAN:
@@ -6529,6 +6529,11 @@ async def game_pass_order_menu(query, context):
     await show_rental_order_menu(query, game_pass_order_details(customer, True) + extra, game_pass_order_rows(customer, True))
 
 
+def pubg_order_summary(package, order_ref, amount=None):
+    price_line = f"\n💰 المبلغ: {amount:,} دينار" if amount is not None else ""
+    return f"🎮 الباقة: {package}{price_line}\n🧾 رقم طلب الشحن: {order_ref}"
+
+
 async def game_pass_payment_proof(update, context, oid):
     uid = update.effective_user.id
     photo = update.message.photo[-1].file_id
@@ -6553,10 +6558,15 @@ async def game_pass_payment_proof(update, context, oid):
             ADMIN_CHAT_ID, photo, caption=game_pass_order_details(order, True),
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مراجعة الطلب", callback_data=f"gpord:review:{oid}")]]),
         )
-        response = f"وصل إثبات طلب {ref} للإدارة. انتظر مراجعة الدفع."
+        response = ("وصل إثبات الدفع للإدارة. انتظر مراجعة الدفع." if order[2] == PUBG_TOPUP_PLAN
+                    else f"وصل إثبات طلب {ref} للإدارة. انتظر مراجعة الدفع.")
     except Exception as e:
         print("GAME PASS PROOF NOTIFICATION:", type(e).__name__, flush=True)
-        response = f"انحفظ إثبات طلب {ref} بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب."
+        response = ("انحفظ إثبات الدفع بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب."
+                    if order[2] == PUBG_TOPUP_PLAN else
+                    f"انحفظ إثبات طلب {ref} بقائمة المراجعة. إذا تأخر الرد، تواصل ويه الإدارة واذكر رقم الطلب.")
+    if order[2] == PUBG_TOPUP_PLAN:
+        response += "\n" + pubg_order_summary(order[3], ref)
     await update.message.reply_text(response, reply_markup=InlineKeyboardMarkup(
         [[InlineKeyboardButton("📋 تفاصيل طلبي", callback_data=f"gpord:view:{oid}")]]
     ))
@@ -6604,8 +6614,11 @@ async def payment_method_callback(query, context, data):
         subtotal = f"المبلغ المطلوب: {amount:,} دينار"
     diamond_game = {LUDO_TOPUP_PLAN: "يلا لودو", FREE_FIRE_TOPUP_PLAN: "فري فاير"}.get(order[0]) if kind == "gp" else None
     diamond_info = f"💎 باقة {diamond_game}: {html.escape(order[2])}\n" if diamond_game else ""
+    heading = (f"{pubg_order_summary(html.escape(order[2]), order_ref, amount)}\n💳 {html.escape(label)}"
+               if kind == "gp" and order[0] == PUBG_TOPUP_PLAN
+               else f"{diamond_info}💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}")
     await query.message.reply_text(
-        f"{diamond_info}💳 {html.escape(label)} | طلب {order_ref}\n{subtotal}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
+        f"{heading}\nرقم التحويل:\n<code>{html.escape(number)}</code>\n"
         "<b>1.</b> انسخ رقم التحويل وحوّل المبلغ.\n"
         "<b>2.</b> اضغط «أرسل إثبات الدفع» ودز صورة التحويل.",
         parse_mode="HTML",
@@ -6663,8 +6676,11 @@ async def payment_proof_prompt(query, context, data):
     unit = "رصيد آسيا" if amount != order[1] else "دينار"
     diamond_game = {LUDO_TOPUP_PLAN: "يلا لودو", FREE_FIRE_TOPUP_PLAN: "فري فاير"}.get(order[0]) if kind == "gp" else None
     diamond_info = f"💎 باقة {diamond_game}: {order[2]}\n" if diamond_game else ""
+    heading = (pubg_order_summary(order[2], order_ref, amount)
+               if kind == "gp" and order[0] == PUBG_TOPUP_PLAN
+               else f"{diamond_info}📸 طلب {order_ref} | {amount:,} {unit}")
     prompt = await query.message.reply_text(
-        f"{diamond_info}📸 طلب {order_ref} | {amount:,} {unit}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
+        f"{heading}\nدز صورة التحويل هسه. بعد الإرسال نراجع دفعتك.",
         reply_markup=ForceReply(),
     )
     context.user_data["payment_proof_input"] = (kind, order_id, prompt.message_id, label, key, time.monotonic() + 600)
