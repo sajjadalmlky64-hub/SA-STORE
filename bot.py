@@ -19,6 +19,8 @@ from telegram.error import BadRequest, Forbidden, TelegramError
 
 from telegram import (
     Update,
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup
@@ -3447,6 +3449,132 @@ async def my_id(
 # سجل الطلبات - أمر الأدمن
 # =========================================================
 
+
+CUSTOMER_ORDERS_TEXT = "📋 طلباتي\nاختار نوع الطلب حتى تتابع حالته."
+
+
+def customer_orders_home_rows():
+    b = InlineKeyboardButton
+    return [
+        [b("🎮 طلبات الإيجار", callback_data="myord:rent:0")],
+        [b("⏳ متابعة الإيجارات", callback_data="myord:active:0")],
+        [b("🛍️ الاشتراكات والبطاقات وشحن الموبايل", callback_data="gpord:mine")],
+        [b("🟢 طلبات ألعاب Xbox", callback_data="myord:xbox:0")],
+        [b("⬅️ القائمة الرئيسية", callback_data="platform:choose")],
+    ]
+
+
+async def customer_orders_command(update, context):
+    if not update.message or not update.effective_chat or update.effective_chat.type != "private":
+        return
+    if (context.args is not None and update.message.text.split(maxsplit=1)[0].split("@")[0].lower() == "/orders"
+            and ADMIN_CHAT_ID and str(update.effective_user.id) == str(ADMIN_CHAT_ID)):
+        await admin_orders_command(update, context)
+        return
+    await update.message.reply_text(CUSTOMER_ORDERS_TEXT, reply_markup=InlineKeyboardMarkup(customer_orders_home_rows()))
+
+
+def customer_orders_page(uid, section, page, now):
+    page_size = 8
+    limit = page_size + 1
+    offset = page_size * page
+    with sqlite3.connect(DB_FILE) as c:
+        if section == "rent":
+            rows = c.execute("""
+                SELECT id,game,status,kind FROM (
+                  SELECT id,game,status,'rent' AS kind FROM loyalty_orders WHERE uid=?
+                  UNION ALL
+                  SELECT id,game,status,'coupon' AS kind FROM coupon_requests WHERE uid=?
+                )
+                ORDER BY id DESC, kind ASC LIMIT ? OFFSET ?
+            """, (uid, uid, limit, offset)).fetchall()
+        elif section == "active":
+            rows = c.execute("""
+                SELECT r.game,r.slot,r.state,r.ends FROM rental_delivery d
+                JOIN rentals r ON r.game=d.game AND r.slot=d.slot
+                WHERE d.uid=? AND r.state IN ('active','download','hold')
+                ORDER BY r.ends DESC,r.game,r.slot LIMIT ? OFFSET ?
+            """, (uid, limit, offset)).fetchall()
+        else:
+            rows = c.execute("SELECT id,game_name FROM orders WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                             (uid, limit, offset)).fetchall()
+
+    def game_title(i):
+        return str(RENTALS[i][0])[:80] if isinstance(i, int) and 0 <= i < len(RENTALS) else "لعبة إيجار"
+
+    def label(raw):
+        return " ".join((raw or "").split())[:80] or "لعبة Xbox"
+
+    if section == "rent":
+        title = "🎮 طلبات الإيجار"
+        states = {"pending": "بانتظار الدفع أو المراجعة", "approved": "تم قبول الطلب",
+                  "rejected": "لم تتم الموافقة", "cancelled": "ملغي"}
+        lines = [f"{'طلب كوبون' if kind == 'coupon' else 'طلب إيجار'} #{oid} · {game_title(game)}\n"
+                 f"الحالة: {states.get(state, 'تواصل ويه الإدارة')}" for oid, game, state, kind in rows[:page_size]]
+    elif section == "active":
+        title = "⏳ متابعة الإيجارات"
+        def rental_label(state, ends):
+            if state == "download":
+                return "بانتظار تسجيل الدخول أو اكتمال التحميل"
+            if state == "hold":
+                return "تواصل ويه الإدارة"
+            if not ends or ends <= now:
+                return "انتهى الإيجار"
+            hours = max(1, math.ceil((ends - now) / 3600))
+            days, remainder = divmod(hours, 24)
+            left = f"{days} يوم و{remainder} ساعة" if days else f"{remainder} ساعة"
+            return f"الإيجار فعال · باقي {left} تقريبا"
+        lines = [f"{game_title(game)} · {'أساسي' if slot == 'p' else 'ثانوي'}\nالحالة: {rental_label(state, ends)}"
+                 for game, slot, state, ends in rows[:page_size]]
+    else:
+        title = "🟢 طلبات ألعاب Xbox"
+        lines = [f"طلب #{oid} · {label(name)}\nالحالة: الطلب مسجل، تابع ويا الإدارة."
+                 for oid, name in rows[:page_size]]
+    return title + "\n\n" + ("\n\n".join(lines) if lines else "ماكو طلبات بهالقسم."), len(rows) > page_size
+
+
+async def customer_orders_callback(query):
+    if query.message.chat.type != "private":
+        await query.answer("افتح البوت بالخاص.", show_alert=True)
+        return
+    if query.data == "myord:home":
+        await show_rental_order_menu(query, CUSTOMER_ORDERS_TEXT, customer_orders_home_rows())
+        return
+    match = re.fullmatch(r"myord:(rent|active|xbox):([0-9]{1,6})", query.data)
+    if not match:
+        await query.answer("خيار غير صالح.", show_alert=True)
+        return
+    section, page_text = match.groups()
+    page = int(page_text)
+    text, more = customer_orders_page(query.from_user.id, section, page, time.time())
+    b = InlineKeyboardButton
+    nav = []
+    if page:
+        nav.append(b("⬅️ السابق", callback_data=f"myord:{section}:{page-1}"))
+    if more:
+        nav.append(b("التالي ➡️", callback_data=f"myord:{section}:{page+1}"))
+    rows = [nav] if nav else []
+    rows.append([b("⬅️ طلباتي", callback_data="myord:home")])
+    await show_rental_order_menu(query, text, rows)
+
+
+async def configure_customer_orders_command(bot):
+    scope = BotCommandScopeAllPrivateChats()
+    try:
+        scoped = await bot.get_my_commands(scope=scope)
+        current = scoped or await bot.get_my_commands()
+        if not current:
+            current = [BotCommand("start", "القائمة الرئيسية"), BotCommand("subs", "الاشتراكات")]
+        if any(c.command == "orders" and c.description == "طلباتي" for c in current):
+            return
+        updated = [BotCommand(c.command, "طلباتي") if c.command == "orders" else c for c in current]
+        if not any(c.command == "orders" for c in updated):
+            updated.append(BotCommand("orders", "طلباتي"))
+        await bot.set_my_commands(updated, scope=scope)
+    except TelegramError as e:
+        print("CUSTOMER ORDERS MENU:", type(e).__name__, flush=True)
+
+
 async def admin_orders_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -6217,7 +6345,7 @@ STORE_ORDER_PAGE_SIZE = 8
 
 async def show_store_order_list(query, uid, action, parts):
     admin = action == "admin"
-    title = "📋 إدارة طلبات الاشتراكات والبطاقات" if admin else "📋 طلباتي — الاشتراكات والبطاقات"
+    title = "📋 إدارة طلبات الاشتراكات والبطاقات" if admin else "📋 طلباتي — الاشتراكات والبطاقات وشحن الموبايل"
     root = f"gpord:{action}"
     sections = dict(STORE_ORDER_SECTIONS)
     state = page = None
@@ -6260,7 +6388,8 @@ async def show_store_order_list(query, uid, action, parts):
                 rows.append(nav)
     if state is None:
         title += "\nاختار حالة الطلب حتى تشوف التفاصيل."
-        rows.append([b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")])
+        rows.append([b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")] if admin else
+                    [b("⬅️ طلباتي", callback_data="myord:home")])
     else:
         title += f"\n{sections[state]} ({total})"
         title += f"\nصفحة {page + 1} من {last + 1}" if total else "\nماكو طلبات بهالحالة."
@@ -7074,6 +7203,9 @@ async def button_handler(
         await subscription_price_callback(query, context)
         return
 
+    if data.startswith("myord:"):
+        await customer_orders_callback(query)
+        return
     if data.startswith("gpord:"):
         await game_pass_order_menu(query, context)
         return
@@ -8025,6 +8157,7 @@ async def post_init(application: Application):
         print("SA STORE STORAGE: waiting for verified volume and admin backup", flush=True)
         return
     await start_store_runtime(application)
+    await configure_customer_orders_command(application.bot)
 
 
 def enable_unconfirmed_rental_inventory():
@@ -8188,8 +8321,8 @@ def main():
 
     application.add_handler(
         CommandHandler(
-            "orders",
-            admin_orders_command
+            ["orders", "myorders"],
+            customer_orders_command
         )
     )
 
