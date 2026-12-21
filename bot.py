@@ -4668,6 +4668,66 @@ def rental_customer(i,slot):
         row=c.execute('SELECT customer FROM rental_customers WHERE game=? AND slot=?',(i,slot)).fetchone()
     return row[0] if row else 'غير مسجل'
 
+async def rental_admin_notice_once(bot, i, slot, ends, kind):
+    if not ADMIN_CHAT_ID or not 0 <= i < len(RENTALS) or slot not in ("p", "s"):
+        return
+    if kind == "end" and (not isinstance(ADMIN_CHAT_ID, int) or ADMIN_CHAT_ID <= 0):
+        return  # Never put renter details in a group or channel.
+
+    def current():
+        with sqlite3.connect(DB_FILE) as c:
+            return c.execute("""
+                SELECT rc.customer, d.uid
+                FROM rentals r
+                LEFT JOIN rental_customers rc ON rc.game=r.game AND rc.slot=r.slot
+                LEFT JOIN rental_delivery d ON d.game=r.game AND d.slot=r.slot
+                WHERE r.game=? AND r.slot=? AND r.ends=? AND r.state='active'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM rental_notices n
+                    WHERE n.game=r.game AND n.slot=r.slot AND n.ends=r.ends AND n.kind=?
+                  )
+            """, (i, slot, ends, kind)).fetchone()
+
+    record = current()
+    if record is None:
+        return
+    label = "الأساسي" if slot == "p" else "الثانوي"
+    text = f"⏰ {RENTALS[i][0]} — {label}: متبقي أقل من 24 ساعة."
+    kwargs = {}
+    if kind == "end":
+        stored, uid = record
+        customer = " ".join((stored or "").split())
+        uid = uid if isinstance(uid, int) and uid > 0 else None
+        if uid and (not customer or customer.isdecimal()):
+            try:
+                chat = await bot.get_chat(uid, read_timeout=5, connect_timeout=5)
+                customer = " ".join(rental_order_display_name(chat).split())
+            except Exception:
+                pass
+            if current() != record:
+                return  # A different rental, extension or cleared slot superseded this notice.
+        if customer.isdecimal():
+            customer = ""
+        text = (f"⏰ انتهى إيجار {RENTALS[i][0]} — {label}\n"
+                f"الزبون: {customer[:120] or 'الاسم مو مسجل'}\n\n"
+                "راسل الزبون حتى يحذف حساب الإيجار من جهازه قبل ما تتيح الحساب من جديد.")
+        if uid:
+            target = f"tg://user?id={uid}"
+        elif re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", customer):
+            target = "https://t.me/" + customer[1:]
+        else:
+            target = None
+        if target:
+            kwargs["reply_markup"] = InlineKeyboardMarkup([[InlineKeyboardButton("💬 راسل الزبون", url=target)]])
+    try:
+        await bot.send_message(ADMIN_CHAT_ID, text, **kwargs)
+    except Exception as e:
+        print("RENTAL ADMIN NOTICE:", type(e).__name__)
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("INSERT OR IGNORE INTO rental_notices VALUES(?,?,?,?)", (i, slot, ends, kind))
+
+
 async def rental_notice_loop(application):
     while True:
         try:
@@ -4685,16 +4745,7 @@ async def rental_notice_loop(application):
                 with sqlite3.connect(DB_FILE) as c:
                     c.execute('DELETE FROM rental_watch WHERE game=? AND slot=? AND user=?',(i,slot,user))
             for i,slot,ends in active:
-                kind = 'end' if ends<=now else 'day'
-                with sqlite3.connect(DB_FILE) as c:
-                    sent = c.execute('SELECT 1 FROM rental_notices WHERE game=? AND slot=? AND ends=? AND kind=?',(i,slot,ends,kind)).fetchone()
-                if sent or not ADMIN_CHAT_ID: continue
-                try:
-                    await application.bot.send_message(ADMIN_CHAT_ID, f'⏰ {RENTALS[i][0]} — {"الأساسي" if slot=="p" else "الثانوي"}: '+('انتهت المدة، تأكد من الاسترجاع ثم أتح الحساب.' if kind=='end' else 'متبقي أقل من 24 ساعة.'))
-                except Exception as e:
-                    print('RENTAL ADMIN NOTICE:',type(e).__name__); continue
-                with sqlite3.connect(DB_FILE) as c:
-                    c.execute('INSERT OR IGNORE INTO rental_notices VALUES(?,?,?,?)',(i,slot,ends,kind))
+                await rental_admin_notice_once(application.bot, i, slot, ends, 'end' if ends <= now else 'day')
         except Exception as e:
             print('RENTAL NOTICE LOOP:',type(e).__name__)
         await asyncio.sleep(30)
