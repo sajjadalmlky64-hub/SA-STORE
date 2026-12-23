@@ -6796,12 +6796,154 @@ async def rental_extra_loop(application):
         except Exception as e: print('RENTAL EXTRA:',type(e).__name__)
         await asyncio.sleep(60)
 
+
+# Read-only owner dashboard: existing rental states remain the source of truth.
+RENTAL_DASHBOARD_FILTERS = (
+    ("active", "🔴 مؤجرة"),
+    ("soon", "⏰ تنتهي خلال 24 ساعة"),
+    ("download", "📥 جاري التحميل / الدخول"),
+    ("expired", "⌛ انتهت وتنتظر التأكيد"),
+    ("free", "🟢 متوفرة"),
+    ("other", "🟡 محجوزة / غير متوفرة"),
+)
+
+
+def rental_dashboard_snapshot(c, now):
+    states = {(g, s): (state, ends) for g, s, state, ends in
+              c.execute("SELECT game,slot,state,ends FROM rentals")}
+    customers = {(g, s): name for g, s, name in
+                 c.execute("SELECT game,slot,customer FROM rental_customers")}
+    deliveries = {(g, s): (uid, status) for g, s, uid, status in
+                  c.execute("SELECT game,slot,uid,status FROM rental_delivery")}
+    pending = {}
+    for table in ("loyalty_orders", "coupon_requests"):
+        for g, option, n in c.execute(
+            f"SELECT game,option,COUNT(*) FROM {table} WHERE status='pending' GROUP BY game,option"
+        ):
+            key = (g, "s" if option == 2 else "p")
+            pending[key] = pending.get(key, 0) + n
+
+    result = []
+    for i, row in enumerate(RENTALS):
+        name, _, d1, p1, d2, p2, d3, p3 = row
+        hidden = i in HIDDEN_RENTALS
+        for slot, configured in (("p", (d1 > 0 and p1 > 0) or (d2 > 0 and p2 > 0)),
+                                 ("s", d3 > 0 and p3 > 0)):
+            key = (i, slot)
+            if not configured and key not in states and key not in customers and key not in deliveries and key not in pending:
+                continue
+            state, ends = states.get(key, (None, 0))
+            ends = ends or 0
+            count = pending.get(key, 0)
+            uid, delivery_status = deliveries.get(key, (None, None))
+            customer = " ".join((customers.get(key) or "").split())[:120]
+            if not customer and uid:
+                customer = f"ID: {uid}"
+            if state == "active":
+                category = "active" if ends > now else "expired"
+                hours = max(0, math.ceil((ends-now)/3600))
+                detail = (f"متبقي {hours//24} يوم و{hours%24} ساعة" if hours else
+                          "انتهت المدة — بانتظار حذف الحساب وتأكيد التوفر")
+            elif state == "download":
+                category = "download"
+                if delivery_status == "delivered" and not rental_is_bundle(i):
+                    detail = "تم الدخول — جاري التحميل"
+                elif delivery_status == "sent":
+                    detail = "وصل الباركود — بانتظار تأكيد الدخول"
+                else:
+                    detail = "بانتظار تسجيل الدخول"
+            elif state == "free" and configured and not hidden and not (count and rental_is_bundle(i)) and not customer and not uid:
+                category, detail = "free", "متوفر"
+            else:
+                category = "other"
+                if state == "free" and count and rental_is_bundle(i):
+                    detail = "بانتظار مراجعة طلب البكج"
+                elif state == "hold" or customer or uid:
+                    detail = "محجوز / غير متوفر"
+                elif hidden:
+                    detail = "مخفي من الكتالوج"
+                else:
+                    detail = "بانتظار تأكيد التوفر"
+            result.append(dict(game=i, slot=slot, name=name, customer=customer,
+                               category=category, ends=ends, detail=detail,
+                               hidden=hidden, pending=count))
+    return result
+
+
+def rental_dashboard_page(entries, filter_key, page, now):
+    filters = dict(RENTAL_DASHBOARD_FILTERS)
+    filter_key = filter_key if filter_key in filters else "active"
+    def matches(entry, key):
+        return (entry["category"] == "active" and entry["ends"] <= now + 86400
+                if key == "soon" else entry["category"] == key)
+    counts = {key: sum(matches(entry,key) for entry in entries) for key in filters}
+    selected = [entry for entry in entries if matches(entry,filter_key)]
+    if filter_key in ("active", "soon", "expired"):
+        selected.sort(key=lambda e: (e["ends"], e["name"].casefold(), e["slot"]))
+    else:
+        selected.sort(key=lambda e: (e["name"].casefold(), e["slot"]))
+    size = 6
+    pages = max(1, (len(selected)+size-1)//size)
+    page = min(max(page, 0), pages-1)
+    lines = ["📊 لوحة الإيجارات — الإدارة فقط", f"إجمالي الحسابات: {len(entries)}",
+             f"🔴 مؤجرة: {counts['active']} (منها {counts['soon']} تنتهي خلال 24 ساعة)",
+             f"📥 تحميل / دخول: {counts['download']} | ⌛ انتهت: {counts['expired']}",
+             f"🟢 متوفرة: {counts['free']} | 🟡 محجوزة / غير متوفرة: {counts['other']}",
+             "", f"{filters[filter_key]} — {page+1}/{pages}"]
+    buttons = [[InlineKeyboardButton(f"{label} ({counts[key]})",
+                                      callback_data=f"rent:dash:{key}:0")]
+               for key, label in RENTAL_DASHBOARD_FILTERS]
+    for n, entry in enumerate(selected[page*size:(page+1)*size], 1+page*size):
+        label = "أساسي" if entry["slot"] == "p" else "ثانوي"
+        name = " ".join(str(entry["name"]).split())[:135]
+        lines.extend(["", f"{n}. {name} — {label}" + (" (مخفية)" if entry["hidden"] else ""),
+                      entry["detail"]])
+        if entry["category"] != "free":
+            lines.append("👤 الزبون: " + (entry["customer"] or "غير مسجل"))
+        if entry["pending"]:
+            lines.append(f"📋 طلبات بانتظار المراجعة: {entry['pending']}")
+        buttons.append([InlineKeyboardButton(f"{n}. إدارة {name[:45]} — {label}",
+                                             callback_data=f"rent:manage:{entry['game']}")])
+    if not selected:
+        lines.append("ماكو حسابات بهالقائمة حالياً.")
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"rent:dash:{filter_key}:{page-1}"))
+    if page+1 < pages:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"rent:dash:{filter_key}:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.extend([[InlineKeyboardButton("🔄 تحديث اللوحة", callback_data=f"rent:dash:{filter_key}:{page}")],
+                    [InlineKeyboardButton("⬅️ إدارة التأجير", callback_data="rent:admin:0")]])
+    return "\n".join(lines), buttons
+
+
 async def rental_handler(query, data, context):
     admin = bool(ADMIN_CHAT_ID and str(query.from_user.id)==str(ADMIN_CHAT_ID))
     parts=data.split(':'); action=parts[1]
     if action in ('admin','manage','set','confirm','customer','clearcustomer','stats','backup','delivered','days','campaign','saleon','saleoff') and not admin:
         await query.answer('غير مصرح',show_alert=True); return
     def b(t,d): return [[InlineKeyboardButton(t,callback_data=d)]]
+    if action == 'dash':
+        if not admin or not query.message or query.message.chat.type != 'private':
+            await query.answer('اللوحة متاحة للإدارة في المحادثة الخاصة فقط.', show_alert=True)
+            return
+        filter_key = parts[2] if len(parts) > 2 else 'active'
+        try:
+            page = int(parts[3]) if len(parts) > 3 else 0
+        except ValueError:
+            page = 0
+        now = datetime.now(timezone.utc).timestamp()
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("BEGIN")
+            entries = rental_dashboard_snapshot(c, now)
+        msg, rows = rental_dashboard_page(entries, filter_key, page, now)
+        try:
+            await show_rental_order_menu(query, msg, rows)
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                raise
+        return
     if action=='qrselect':
         await rental_forward_qr(context,query.from_user.id,int(parts[2]),parts[3],int(parts[4]))
         await query.answer('تم إرسال الصورة'); return
@@ -6872,10 +7014,12 @@ async def rental_handler(query, data, context):
         if page: nav.append(InlineKeyboardButton('⬅️ السابق',callback_data=f'rent:{action}:{page-1}'))
         if start+10<len(RENTALS): nav.append(InlineKeyboardButton('التالي ➡️',callback_data=f'rent:{action}:{page+1}'))
         if nav: rows.append(nav)
+        if action=='admin' and query.message.chat.type == 'private': rows.insert(0, b('📊 لوحة الإيجارات','rent:dash:active:0')[0])
         if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
         if action=='admin': rows+=b('🔥 إدارة خصومات الإيجار','rent:campaign')
         if action=='list' and sale_enabled: rows.insert(0, b('🔥 خصومات الإيجار','rent:sale:0')[0])
         if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine'); rows.append([store_help_button()])
+        if admin and action=='list' and query.message.chat.type == 'private': rows.insert(0, b('📊 لوحة الإيجارات','rent:dash:active:0')[0])
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
         rows+=b('رجوع','platform:playstation')
         msg=f'🎮 {"إدارة التأجير" if action=="admin" else "تأجير ألعاب PlayStation"}\nالصفحة {page+1} من {(len(RENTALS)+9)//10}\n🟢 كلاهما متاح | 🟡 أحدهما متاح | 🔴 غير متاح'
@@ -7077,6 +7221,7 @@ async def button_handler(
                 [InlineKeyboardButton("🛒 اشتراكات PlayStation Plus", callback_data="psplus_menu")],
                 [InlineKeyboardButton("🇹🇷 أسعار البطاقات التركية", callback_data="pscards:tr")],
                 [InlineKeyboardButton("🎮 تأجير الألعاب", callback_data="rent:list:0")],
+                *([[InlineKeyboardButton("📊 لوحة الإيجارات", callback_data="rent:dash:active:0")]] if ADMIN_CHAT_ID and str(query.from_user.id) == str(ADMIN_CHAT_ID) and query.message.chat.type == "private" else []),
                 [store_help_button()],
                 [InlineKeyboardButton("🔄 تغيير المنصة", callback_data="platform:choose")],
             ]
