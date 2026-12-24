@@ -5466,8 +5466,8 @@ PS_PLUS_PLANS = {
     "deluxe": ("بلس ديلوكس — Deluxe", 20, 47, 108),
 }
 PS_TURKISH_CARDS = (
-    (250, 9000), (500, 18000), (750, 27000), (1000, 36000),
-    (1500, 53000), (2000, 71000), (3000, 106000), (4000, 140000),
+    (250, 9000), (500, 17000), (750, 25000), (1000, 33000),
+    (1500, 49000), (2000, 65000), (3000, 97000), (4000, 129000),
 )
 PS_TURKISH_CARD_PLAN = "بطاقة PlayStation Store — تركي"
 XBOX_TURKISH_CARD_PLAN = "بطاقة Xbox Store — تركي"
@@ -8351,10 +8351,28 @@ def enable_unconfirmed_rental_inventory():
         return len(opened), opened_slots
 
 
+def apply_ps_card_prices_dec24():
+    # Owner-approved prices, including any existing overrides. Preserve later edits.
+    from hashlib import sha256
+    migration = "ps-turkish-card-prices-2026-12-24"
+    with sqlite3.connect(DB_FILE, timeout=15) as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY)")
+        if c.execute("SELECT 1 FROM store_migrations WHERE name=?", (migration,)).fetchone():
+            return
+        for amount_try, price_iqd in PS_TURKISH_CARDS:
+            duration = f"{amount_try:,} ليرة تركية"
+            offer = sha256(f"pscards:tr|TR|{duration}".encode()).hexdigest()[:16]
+            c.execute("UPDATE subscription_prices SET price=? WHERE offer=?", (price_iqd, offer))
+        c.execute("INSERT INTO store_migrations VALUES(?)", (migration,))
+    print("SA STORE PS TURKISH CARD PRICES: approved Dec 24 prices applied", flush=True)
+
+
 async def start_store_runtime(application: Application):
     if application.bot_data.get("storage_ready"):
         return
     init_database()
+    apply_ps_card_prices_dec24()
     contest_init()
     with sqlite3.connect(DB_FILE) as c:
         channel_invite_init(c)
