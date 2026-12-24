@@ -126,7 +126,7 @@ class MultipleRentalAccounts(unittest.TestCase):
         asyncio.run(self.call("rental_handler",Query(2,"rent:game:0"),"rent:game:0",ctx))
         self.assertIn("متوفر (1)",captured[-1][0])
         asyncio.run(self.call("loyalty_handler",Query(2,"lo:options:0"),ctx))
-        self.assertTrue(any("lo:request:3:0:" in b.callback_data for b in captured[-1][1]))
+        self.assertTrue(any("lo:request:3:0:" in b.callback_data for row in captured[-1][1] for b in row))
         count=len(self.ns["RENTALS"])
         asyncio.run(self.call("rental_handler",Query(2,"rent:copyok:0:2"),"rent:copyok:0:2",ctx))
         self.assertEqual(len(self.ns["RENTALS"]),count)
