@@ -3816,8 +3816,9 @@ def store_help_catalog(question):
         sale_on = rental_sale_enabled(c)
         free = {(i,slot) for i,slot in c.execute("SELECT game,slot FROM rentals WHERE state='free'")}
     found = []
-    for i, row in enumerate(RENTALS):
-        if i in HIDDEN_RENTALS or (platform and platform not in row[1]):
+    for i in rental_public_ids():
+        row = RENTALS[i]
+        if platform and platform not in row[1]:
             continue
         title = store_help_normalize(row[0])
         genre_match = title.startswith(("resident evil", "silent hill", "reanimal", "little nightmares", "alan wake"))
@@ -3833,10 +3834,11 @@ def store_help_catalog(question):
         if not (match_game or (not terms and (budget is not None or horror))):
             continue
         options = []
-        for o in range(3):
-            slot,days,_,price = rental_offer_price(i,o,sale_on)
-            if (i,slot) in free and days>0 and price>0 and (budget is None or price < budget or (not strict_budget and price==budget)):
-                options.append((price,days,slot))
+        for k in rental_group_members(i):
+            for o in range(3):
+                slot,days,_,price = rental_offer_price(k,o,sale_on)
+                if (k,slot) in free and rental_state(k,slot).startswith("🟢") and days>0 and price>0 and (budget is None or price < budget or (not strict_budget and price==budget)):
+                    options.append((price,days,slot))
         if options:
             price,days,slot = min(options)
             found.append((0,price,i,days,slot))
@@ -4545,6 +4547,8 @@ RENTALS = [
 ]
 
 HIDDEN_RENTALS = set()
+# Extra rental copies keep their own stable physical catalog ID.
+RENTAL_ACCOUNT_PARENTS = {}
 
 RENTAL_BUNDLE_NAME = "بكج إيجار الألعاب"
 RENTAL_BUNDLE_ROW = (RENTAL_BUNDLE_NAME, "45", 30, 10, 0, 0, 30, 10)
@@ -4659,11 +4663,136 @@ def catalog_load():
     with sqlite3.connect(DB_FILE) as c:
         c.execute('CREATE TABLE IF NOT EXISTS rental_catalog (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0)')
         c.execute('CREATE TABLE IF NOT EXISTS bot_audience (uid INTEGER PRIMARY KEY)')
+        c.execute('CREATE TABLE IF NOT EXISTS rental_account_parents (game INTEGER PRIMARY KEY, parent INTEGER NOT NULL CHECK(game != parent))')
+        RENTAL_ACCOUNT_PARENTS.clear()
         for i,payload,hidden in c.execute('SELECT id,payload,hidden FROM rental_catalog ORDER BY id'):
             row=tuple(json.loads(payload))
             if i==len(RENTALS): RENTALS.append(row)
             elif i<len(RENTALS): RENTALS[i]=row
             if hidden: HIDDEN_RENTALS.add(i)
+        for game, parent in c.execute('SELECT game,parent FROM rental_account_parents'):
+            if 0 <= parent < game < len(RENTALS) and not rental_is_bundle(parent):
+                RENTAL_ACCOUNT_PARENTS[game] = parent
+
+
+def rental_group_root(i):
+    return RENTAL_ACCOUNT_PARENTS.get(i, i)
+
+
+def rental_group_members(i, visible=True):
+    root = rental_group_root(i)
+    members = [root] + sorted(k for k, v in RENTAL_ACCOUNT_PARENTS.items() if v == root)
+    return [k for k in members if 0 <= k < len(RENTALS) and (not visible or k not in HIDDEN_RENTALS)]
+
+
+def rental_is_multi(i):
+    return len(rental_group_members(i, visible=False)) > 1
+
+
+def rental_public_ids():
+    return [i for i in range(len(RENTALS))
+            if rental_group_root(i) == i and rental_group_members(i)]
+
+
+def rental_public_page(i):
+    ids = rental_public_ids()
+    root = rental_group_root(i)
+    return ids.index(root) // 10 if root in ids else 0
+
+
+def rental_account_label(i):
+    if rental_is_multi(i) and i == rental_group_root(i):
+        return RENTALS[i][0] + " — حساب 1"
+    return RENTALS[i][0]
+
+
+def rental_group_name(i):
+    return RENTALS[rental_group_root(i)][0]
+
+
+def rental_copy_add(parent, expected_count):
+    """Append a held copy, or link an exact existing account-N row. Never reassign old records."""
+    import json
+    root = rental_group_root(parent)
+    if not 0 <= root < len(RENTALS) or rental_is_bundle(root):
+        return None
+    copies = rental_group_members(root, visible=False)
+    if len(copies) != expected_count or len(copies) >= 20:
+        return None
+    with sqlite3.connect(DB_FILE, timeout=15) as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT COUNT(*) FROM rental_account_parents WHERE parent=?", (root,)).fetchone()[0] != expected_count - 1:
+            return None
+        number = len(copies) + 1
+        name = RENTALS[root][0]
+        aliases = {name.casefold() + " - حساب " + str(number), name.casefold() + " — حساب " + str(number)}
+        existing = [i for i, row in enumerate(RENTALS) if i not in copies and row[0].strip().casefold() in aliases]
+        if existing:
+            if len(existing) != 1 or existing[0] <= root or rental_is_multi(existing[0]) or rental_is_bundle(existing[0]):
+                return None
+            i = existing[0]
+            if RENTALS[i][1] != RENTALS[root][1]:
+                return None
+            c.execute("INSERT INTO rental_account_parents VALUES(?,?)", (i, root))
+            linked = True
+        else:
+            i = len(RENTALS)
+            if c.execute("SELECT 1 FROM rental_catalog WHERE id>=? LIMIT 1", (i,)).fetchone():
+                return None
+            if any(c.execute(f"SELECT 1 FROM {table} WHERE game>=? LIMIT 1", (i,)).fetchone()
+                   for table in ("rentals", "rental_delivery", "rental_customers", "loyalty_orders", "coupon_requests", "rental_watch", "rental_notices")):
+                return None
+            row = (name + f" — حساب {number}", *RENTALS[root][1:])
+            c.execute("INSERT INTO rental_catalog VALUES(?,?,0)", (i, json.dumps(row, ensure_ascii=False)))
+            c.executemany("INSERT INTO rentals(game,slot,state,ends) VALUES(?,?,'hold',0)", [(i, 'p'), (i, 's')])
+            c.execute("INSERT INTO rental_account_parents VALUES(?,?)", (i, root))
+            linked = False
+    if not linked:
+        RENTALS.append(row)
+    RENTAL_ACCOUNT_PARENTS[i] = root
+    return i, linked
+
+
+def rental_multi_pending(c, i, slot):
+    if not rental_is_multi(i):
+        return False
+    return any(c.execute(
+        f"SELECT 1 FROM {table} WHERE game=? AND status='pending' "
+        "AND CASE WHEN option=2 THEN 's' ELSE 'p' END=? LIMIT 1", (i, slot)
+    ).fetchone() for table in ("loyalty_orders", "coupon_requests"))
+
+
+def rental_group_available(i, slot):
+    return any(rental_state(k, slot).startswith("🟢") and
+               any(s == slot and days > 0 and price > 0 for s, days, price in (coupon_price(k,o) for o in range(3)))
+               for k in rental_group_members(i))
+
+
+def rental_group_status(i):
+    p, s = (rental_group_available(i, slot) for slot in ("p", "s"))
+    return "🟢" if p and s else "🟡" if p or s else "🔴"
+
+
+def rental_group_offers(i, enabled=False, coupon=False, available_only=True):
+    # Preserve the physical ID in every callback/order. Equivalent quotes appear once.
+    options, seen = [], set()
+    for k in rental_group_members(i):
+        if available_only:
+            available, _ = rental_duration_options(k)
+        else:
+            available = [(o, *coupon_price(k,o)) for o in range(3)]
+        for o, slot, days, price in available:
+            if days <= 0 or price <= 0:
+                continue
+            _, _, original, current = rental_offer_price(k, o, enabled)
+            price = original if coupon else current
+            key = (slot, days, price)
+            if key in seen:
+                continue
+            seen.add(key)
+            options.append((k, o, slot, days, original, price))
+    return sorted(options, key=lambda v: (v[2] != "p", v[3], v[5], v[0]))
+
 
 def catalog_save(i,row,hidden=0):
     import json
@@ -4782,7 +4911,7 @@ async def catalog_callback(query,context):
 def rental_state(i, slot):
     with sqlite3.connect(DB_FILE) as c:
         row = c.execute('SELECT state, ends FROM rentals WHERE game=? AND slot=?',(i,slot)).fetchone()
-        pending = bool(row and row[0]=='free' and rental_bundle_pending(c,i,slot))
+        pending = bool(row and row[0]=='free' and (rental_bundle_pending(c,i,slot) or rental_multi_pending(c,i,slot)))
     if pending: return '🟡 بانتظار مراجعة طلب'
     if not row: return '🟡 بانتظار تأكيد التوفر'
     if row[0]=='free': return '🟢 متوفر'
@@ -4830,7 +4959,7 @@ async def rental_admin_notice_once(bot, i, slot, ends, kind):
     if record is None:
         return
     label = "الأساسي" if slot == "p" else "الثانوي"
-    text = f"⏰ {RENTALS[i][0]} — {label}: متبقي أقل من 24 ساعة."
+    text = f"⏰ {rental_account_label(i)} — {label}: متبقي أقل من 24 ساعة."
     kwargs = {}
     if kind == "end":
         stored, uid = record
@@ -4846,7 +4975,7 @@ async def rental_admin_notice_once(bot, i, slot, ends, kind):
                 return  # A different rental, extension or cleared slot superseded this notice.
         if customer.isdecimal():
             customer = ""
-        text = (f"⏰ انتهى إيجار {RENTALS[i][0]} — {label}\n"
+        text = (f"⏰ انتهى إيجار {rental_account_label(i)} — {label}\n"
                 f"الزبون: {customer[:120] or 'الاسم مو مسجل'}\n\n"
                 "راسل الزبون حتى يحذف حساب الإيجار من جهازه قبل ما تتيح الحساب من جديد.")
         if uid:
@@ -4871,12 +5000,12 @@ async def rental_notice_loop(application):
         try:
             now = datetime.now(timezone.utc).timestamp()
             with sqlite3.connect(DB_FILE) as c:
-                watches = c.execute("SELECT w.game,w.slot,w.user FROM rental_watch w LEFT JOIN rentals r ON r.game=w.game AND r.slot=w.slot WHERE r.state='free'").fetchall()
+                watches = c.execute("SELECT w.game,w.slot,w.user FROM rental_watch w").fetchall()
                 active = c.execute("SELECT game,slot,ends FROM rentals WHERE state='active' AND ends<=?", (now+86400,)).fetchall()
             for i,slot,user in watches:
-                if not rental_state(i,slot).startswith('🟢'): continue
+                if not 0 <= i < len(RENTALS) or not rental_group_available(i,slot): continue
                 try:
-                    await application.bot.send_message(user, f'🔔 {RENTALS[i][0]} — {"الأساسي" if slot=="p" else "الثانوي"} متوفر الآن!\nللطلب: {ORDER_URL}')
+                    await application.bot.send_message(user, f'🔔 {rental_group_name(i)} — {"الأساسي" if slot=="p" else "الثانوي"} متوفر الآن!\nللطلب: {ORDER_URL}')
                 except Exception as e:
                     print('RENTAL WATCH:', type(e).__name__)
                     if type(e).__name__ != 'Forbidden': continue
@@ -5191,12 +5320,20 @@ async def coupon_handler(query, context):
     if not coupon: await query.answer('الكوبون غير متاح لك',show_alert=True); return
     kind,value=coupon
     if action=='games':
-        page=max(0,min(int(p[3]),(len(RENTALS)-1)//10)); rows=[b(RENTALS[i][0],f'cp:options:{code}:{i}') for i in range(page*10,min(page*10+10,len(RENTALS))) if i not in HIDDEN_RENTALS];
+        ids = rental_public_ids()
+        page=max(0,min(int(p[3]),max(0,(len(ids)-1)//10))); rows=[b(rental_group_name(i),f'cp:options:{code}:{i}') for i in ids[page*10:page*10+10]]
         if page: rows.append(b('السابق',f'cp:games:{code}:{page-1}'))
-        if (page+1)*10<len(RENTALS): rows.append(b('التالي',f'cp:games:{code}:{page+1}'))
+        if (page+1)*10<len(ids): rows.append(b('التالي',f'cp:games:{code}:{page+1}'))
         await show('اختار اللعبة',rows+[b('رجوع','cp:mine')]); return
     i=int(p[3]);
-    if not 0<=i<len(RENTALS) or i in HIDDEN_RENTALS: await query.answer('خيار غير صالح'); return
+    if not 0<=i<len(RENTALS) or (i in HIDDEN_RENTALS and not (action=='options' and rental_group_members(i))): await query.answer('خيار غير صالح'); return
+    if action=='options' and rental_is_multi(i):
+        root = rental_group_root(i)
+        offers = rental_group_offers(root, coupon=True)
+        rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {price-coupon_discount(price,kind,value):,} دينار',
+                  f'cp:request:{code}:{k}:{o}') for k, o, slot, days, _, price in offers]
+        await show(rental_group_name(root)+'\n'+('اختار مدة الإيجار والسعر بعد خصم الكوبون. الكوبون ما ينضاف فوق تخفيضات الإيجار.' if rows else 'ماكو مدة متاحة حاليا.'),
+                   rows+[b('🔄 تحديث الحالة',f'cp:options:{code}:{root}'),b('رجوع',f'cp:games:{code}:{rental_public_page(root)}')]); return
     if action=='options':
         options, states = rental_duration_options(i)
         if not options:
@@ -5216,12 +5353,12 @@ async def coupon_handler(query, context):
             c.execute('BEGIN IMMEDIATE')
             state=c.execute('SELECT state FROM rentals WHERE game=? AND slot=?',(i,slot)).fetchone()
             if not state or state[0]!='free': await query.answer('غير متوفر',show_alert=True); return
-            if rental_bundle_pending(c,i,slot): await query.answer('أكو طلب للبكج قيد المراجعة.',show_alert=True); return
+            if rental_bundle_pending(c,i,slot) or rental_multi_pending(c,i,slot): await query.answer('أكو طلب لهذا الحساب قيد المراجعة. حدّث الخيارات.',show_alert=True); return
             changed=c.execute("UPDATE coupons SET status='pending' WHERE code=? AND uid=? AND status='available'",(code,uid)).rowcount
             if not changed: await query.answer('الكوبون محجوز أو مستخدم',show_alert=True); return
             rid=c.execute("INSERT INTO coupon_requests(code,uid,game,option,price,discount,status) VALUES(?,?,?,?,?,?,'pending')",(code,uid,i,o,price,discount)).lastrowid
             save_rental_order_customer(c, "cp", rid, query.from_user)
-        try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب كوبون جديد #{rid}\n{RENTALS[i][0]}\nالمطلوب {price-discount:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'cp:review:{rid}')]))
+        try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب كوبون جديد #{rid}\n{rental_account_label(i)}\nالمطلوب {price-discount:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'cp:review:{rid}')]))
         except Exception: pass
         instruction, payment_rows = payment_checkout_options('cp', rid)
         await show(f'تم تسجيل الطلب #{rid}\nالمطلوب {price-discount:,} دينار\n{instruction}\nالكوبون محجوز حتى الموافقة أو الرفض.',payment_rows+[b('كوبوناتي','cp:mine')]); return
@@ -5279,7 +5416,16 @@ async def loyalty_handler(query, context):
         await show('تم تنفيذ العملية',[b('طلبات الإيجار','lo:admin')]); return
     if action in ('options','request'):
         i=int(p[2]);
-        if not 0<=i<len(RENTALS) or i in HIDDEN_RENTALS: await query.answer('خيار غير صالح'); return
+        if not 0<=i<len(RENTALS) or (i in HIDDEN_RENTALS and not (action=='options' and rental_group_members(i))): await query.answer('خيار غير صالح'); return
+        if action=='options' and rental_is_multi(i):
+            root = rental_group_root(i)
+            with coupon_db() as c:
+                enabled = rental_sale_enabled(c)
+            offers = rental_group_offers(root, enabled)
+            rows = [b(f'{"أساسي" if slot=="p" else "ثانوي"} {days} يوم — {rental_price_label(original,price)}',
+                      f'lo:request:{k}:{o}:{days}:{price}') for k,o,slot,days,original,price in offers]
+            await show(rental_group_name(root)+'\n'+('اختار مدة الإيجار' if rows else 'ماكو مدة متاحة حاليا.'),
+                        rows+[b('🔄 تحديث الحالة',f'lo:options:{root}'),b('رجوع',f'rent:game:{root}')]); return
         if action=='options':
             options, states = rental_duration_options(i)
             if not options:
@@ -5311,10 +5457,10 @@ async def loyalty_handler(query, context):
             if not state or state[0]!='free': await query.answer('غير متوفر',show_alert=True); return
             old=c.execute("SELECT id FROM loyalty_orders WHERE uid=? AND game=? AND option=? AND status='pending'",(uid,i,o)).fetchone()
             if old: await query.answer('عندك طلب قيد المراجعة',show_alert=True); return
-            if rental_bundle_pending(c,i,slot): await query.answer('أكو طلب للبكج قيد المراجعة.',show_alert=True); return
+            if rental_bundle_pending(c,i,slot) or rental_multi_pending(c,i,slot): await query.answer('أكو طلب لهذا الحساب قيد المراجعة. حدّث الخيارات.',show_alert=True); return
             rid=c.execute("INSERT INTO loyalty_orders(uid,game,option,price,status) VALUES(?,?,?,?,'pending')",(uid,i,o,price)).lastrowid
             save_rental_order_customer(c, "lo", rid, query.from_user)
-        try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{RENTALS[i][0]}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
+        try: await context.bot.send_message(ADMIN_CHAT_ID,f'طلب إيجار جديد #{rid}\n{rental_account_label(i)}\n{price:,} دينار',reply_markup=InlineKeyboardMarkup([b('عرض الطلب',f'lo:review:{rid}')]))
         except Exception: pass
         instruction, payment_rows = payment_checkout_options('lo', rid)
         await show(f'تم تسجيل طلب #{rid}\nالمطلوب {price:,} دينار\n{instruction}',payment_rows+[b('مكافآتي','lo:mine'),b('رجوع','rent:list:0')]); return
@@ -6836,6 +6982,7 @@ def rental_dashboard_snapshot(c, now):
     result = []
     for i, row in enumerate(RENTALS):
         name, _, d1, p1, d2, p2, d3, p3 = row
+        name = rental_account_label(i)
         hidden = i in HIDDEN_RENTALS
         for slot, configured in (("p", (d1 > 0 and p1 > 0) or (d2 > 0 and p2 > 0)),
                                  ("s", d3 > 0 and p3 > 0)):
@@ -6862,12 +7009,12 @@ def rental_dashboard_snapshot(c, now):
                     detail = "وصل الباركود — بانتظار تأكيد الدخول"
                 else:
                     detail = "بانتظار تسجيل الدخول"
-            elif state == "free" and configured and not hidden and not (count and rental_is_bundle(i)) and not customer and not uid:
+            elif state == "free" and configured and not hidden and not (count and (rental_is_bundle(i) or rental_is_multi(i))) and not customer and not uid:
                 category, detail = "free", "متوفر"
             else:
                 category = "other"
-                if state == "free" and count and rental_is_bundle(i):
-                    detail = "بانتظار مراجعة طلب البكج"
+                if state == "free" and count and (rental_is_bundle(i) or rental_is_multi(i)):
+                    detail = "بانتظار مراجعة طلب"
                 elif state == "hold" or customer or uid:
                     detail = "محجوز / غير متوفر"
                 elif hidden:
@@ -6996,13 +7143,11 @@ async def rental_handler(query, data, context):
         await show_rental_order_menu(query, msg, rows)
         return
     if action=='sale':
-        ids = [i for i in range(len(RENTALS)) if i not in HIDDEN_RENTALS and has_rental_sale(i, sale_enabled)]
+        ids = [i for i in rental_public_ids() if any(has_rental_sale(k, sale_enabled) for k in rental_group_members(i))]
         page = max(0, min(int(parts[2]), (len(ids)-1)//10))
         rows = []
         for i in ids[page*10:page*10+10]:
-            p_available = rental_state(i, 'p').startswith('🟢')
-            s_available = rental_state(i, 's').startswith('🟢')
-            status = '🟢' if p_available and s_available else '🟡' if p_available or s_available else '🔴'
+            status = rental_group_status(i)
             rows += b(f'{status} {RENTALS[i][0]}', f'rent:game:{i}')
         if page: rows += b('السابق',f'rent:sale:{page-1}')
         if (page+1)*10 < len(ids): rows += b('التالي',f'rent:sale:{page+1}')
@@ -7010,19 +7155,23 @@ async def rental_handler(query, data, context):
         await show_rental_order_menu(query, title, rows + b('رجوع','rent:list:0'))
         return
     if action in ('list','admin'):
-        page=max(0,min(int(parts[2]),(len(RENTALS)-1)//10)); start=page*10
+        all_ids = list(range(len(RENTALS))) if action == "admin" else rental_public_ids()
+        # Bundles remain first, with each logical game shown once to customers.
+        all_ids = [i for i in all_ids if rental_is_bundle(i)] + [i for i in all_ids if not rental_is_bundle(i)]
+        page=max(0,min(int(parts[2]),max(0,(len(all_ids)-1)//10))); start=page*10
         rows=[]
-        indices = [i for i in range(start,min(start+10,len(RENTALS))) if not rental_is_bundle(i)]
-        if page == 0:
-            indices = [i for i in range(len(RENTALS)) if rental_is_bundle(i)] + indices
-        for i in indices:
-            if i in HIDDEN_RENTALS and action=="list": continue
-            a=rental_state(i,'p'); s=rental_state(i,'s')
-            status = '🟢' if a.startswith('🟢') and s.startswith('🟢') else '🟡' if a.startswith('🟢') or s.startswith('🟢') else '🔴'
-            rows+=b(f'{status} {RENTALS[i][0]}' + (' (مخفية)' if i in HIDDEN_RENTALS else ''),f'rent:{"manage" if action=="admin" else "game"}:{i}')
+        for i in all_ids[start:start+10]:
+            if action=="admin":
+                a=rental_state(i,'p'); s=rental_state(i,'s')
+                status = '🟢' if a.startswith('🟢') and s.startswith('🟢') else '🟡' if a.startswith('🟢') or s.startswith('🟢') else '🔴'
+                label = rental_account_label(i) + (' (مخفية)' if i in HIDDEN_RENTALS else '')
+            else:
+                status = rental_group_status(i)
+                label = rental_group_name(i)
+            rows+=b(f'{status} {label}',f'rent:{"manage" if action=="admin" else "game"}:{i}')
         nav=[]
         if page: nav.append(InlineKeyboardButton('⬅️ السابق',callback_data=f'rent:{action}:{page-1}'))
-        if start+10<len(RENTALS): nav.append(InlineKeyboardButton('التالي ➡️',callback_data=f'rent:{action}:{page+1}'))
+        if start+10<len(all_ids): nav.append(InlineKeyboardButton('التالي ➡️',callback_data=f'rent:{action}:{page+1}'))
         if nav: rows.append(nav)
         if action=='admin' and query.message.chat.type == 'private': rows.insert(0, b('📊 لوحة الإيجارات','rent:dash:active:0')[0])
         if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
@@ -7032,10 +7181,65 @@ async def rental_handler(query, data, context):
         if admin and action=='list' and query.message.chat.type == 'private': rows.insert(0, b('📊 لوحة الإيجارات','rent:dash:active:0')[0])
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
         rows+=b('رجوع','platform:playstation')
-        msg=f'🎮 {"إدارة التأجير" if action=="admin" else "تأجير ألعاب PlayStation"}\nالصفحة {page+1} من {(len(RENTALS)+9)//10}\n🟢 كلاهما متاح | 🟡 أحدهما متاح | 🔴 غير متاح'
+        msg=f'🎮 {"إدارة التأجير" if action=="admin" else "تأجير ألعاب PlayStation"}\nالصفحة {page+1} من {max(1,(len(all_ids)+9)//10)}\n🟢 كلاهما متاح | 🟡 أحدهما متاح | 🔴 غير متاح'
     else:
         i=int(parts[2]);
-        if i in HIDDEN_RENTALS and not admin:
+        if not 0 <= i < len(RENTALS):
+            await query.answer("اللعبة غير متاحة",show_alert=True); return
+        if action in ("copy", "copyok"):
+            if not admin or not query.message or query.message.chat.type != "private" or rental_is_bundle(i):
+                await query.answer("غير مصرح", show_alert=True); return
+            root = rental_group_root(i)
+            count = int(parts[3])
+            if count != len(rental_group_members(root, visible=False)):
+                await show_rental_order_menu(query, "القائمة تغيّرت. حدّثها.", b("رجوع", f"rent:manage:{root}")); return
+            if action == "copy":
+                await show_rental_order_menu(query, f"إضافة حساب {count+1} لـ {rental_group_name(root)}؟\n"
+                    "إذا موجود حساب إضافي بالاسم المطابق، ينربط مع اللعبة مع حفظ حالته. الحساب الجديد يبقى غير متوفر حتى تفعّله.",
+                    b("✅ تأكيد إضافة الحساب", f"rent:copyok:{root}:{count}") + b("إلغاء", f"rent:manage:{root}")); return
+            result = rental_copy_add(root, count)
+            if result is None:
+                await show_rental_order_menu(query, "تعذر إضافة الحساب بدون تعارض. ارجع للإدارة وراجع القائمة.", b("رجوع", f"rent:manage:{root}")); return
+            copy, linked = result
+            await show_rental_order_menu(query, ("تم ربط الحساب الموجود مع حفظ حالته." if linked else "✅ انضاف الحساب الجديد. الأساسي والثانوي غير متوفرين حتى تفعّلهم."),
+                b("إدارة الحساب الإضافي", f"rent:manage:{copy}") + b("رجوع للحساب الأول", f"rent:manage:{root}")); return
+        if action == "game" and rental_is_multi(i):
+            root = rental_group_root(i)
+            members = rental_group_members(root)
+            if not members:
+                await query.answer("اللعبة غير متاحة",show_alert=True); return
+            platform = RENTALS[root][1]
+            opts = rental_group_offers(root, sale_enabled)
+            all_prices = rental_group_offers(root, sale_enabled, available_only=False)
+            lines = [f"🎮 {rental_group_name(root)}", "PS4 | PS5" if platform=="45" else "PS5", ""]
+            rows = []
+            for slot, label in (("p","الأساسي"),("s","الثانوي")):
+                count = sum(rental_state(k,slot).startswith("🟢") and
+                            any(s == slot and days > 0 and price > 0 for s,days,price in (coupon_price(k,o) for o in range(3)))
+                            for k in members)
+                lines.append(f"{label}: " + (f"🟢 متوفر ({count})" if count else "🔴 غير متوفر"))
+                if not count:
+                    with sqlite3.connect(DB_FILE) as c:
+                        future = [ends for k in members for (ends,) in c.execute(
+                            "SELECT ends FROM rentals WHERE game=? AND slot=? AND state='active' AND ends>?",
+                            (k,slot,datetime.now(timezone.utc).timestamp()))]
+                    if future:
+                        hours = max(1, math.ceil((min(future)-datetime.now(timezone.utc).timestamp())/3600))
+                        lines.append(f"التوفر المتوقع بعد {hours//24} يوم و{hours%24} ساعة")
+                prices = [(days, original, price) for _, _, opt_slot, days, original, price in all_prices if opt_slot == slot]
+                for days, original, price in prices:
+                    lines.append(f"{days} يوم — {rental_price_label(original, price)}")
+                if not count:
+                    rows += b(f"🔔 نبهني عند توفر {label}", f"rent:watch:{root}:{slot}")
+                lines.append("")
+            lines.append("⚠️ أيام التحميل لا تحتسب من مدة الإيجار.")
+            if opts:
+                rows = b("🛒 اطلب التأجير", f"lo:options:{root}") + rows
+            if any(original > price for _, _, _, _, original, price in all_prices):
+                lines.append(RENTAL_SALE_END_LABEL)
+            rows += b("🔄 تحديث الحالة", f"rent:game:{root}") + b("رجوع للقائمة", f"rent:list:{rental_public_page(root)}")
+            await show_rental_order_menu(query, "\n".join(lines), rows); return
+        if i in HIDDEN_RENTALS and not admin and not (action == "watch" and rental_group_members(i)):
             await query.answer("اللعبة غير متاحة",show_alert=True); return
         name,platform,d1,p1,d2,p2,d3,p3=RENTALS[i]
         if action=='bundle_games':
@@ -7068,10 +7272,10 @@ async def rental_handler(query, data, context):
             slot=parts[3]
             if slot not in ('p','s'):
                 await query.answer('خيار غير صالح'); return
-            if rental_state(i,slot).startswith('🟢'):
+            if rental_group_available(i,slot):
                 await query.answer('الحساب متوفر الآن',show_alert=True); return
             with sqlite3.connect(DB_FILE) as c:
-                c.execute('INSERT OR IGNORE INTO rental_watch VALUES(?,?,?)',(i,slot,query.from_user.id))
+                c.execute('INSERT OR IGNORE INTO rental_watch VALUES(?,?,?)',(rental_group_root(i),slot,query.from_user.id))
             await query.answer('تم تسجيل التنبيه، نراسلك عند التوفر',show_alert=True); return
         if action in ('set','confirm'):
             slot,state=parts[3:5]; days=int(parts[5])
@@ -7092,7 +7296,18 @@ async def rental_handler(query, data, context):
             msg += '\n\n' + RENTAL_SALE_END_LABEL
         rows=[]
         if action=='manage':
-            if not rental_is_bundle(i): rows+=b('✏️ تعديل الأسعار والمدد',f'cat:edit:{i}')
+            if not rental_is_bundle(i):
+                root = rental_group_root(i)
+                count = len(rental_group_members(root, visible=False))
+                rows+=b('✏️ تعديل الأسعار والمدد',f'cat:edit:{i}')
+                if query.message.chat.type == 'private':
+                    if count < 20:
+                        rows+=b('➕ إضافة حساب إضافي',f'rent:copy:{root}:{count}')
+                    for member in rental_group_members(root, visible=False):
+                        if member != i:
+                            rows+=b(f'إدارة {rental_account_label(member)}',f'rent:manage:{member}')
+                if rental_is_multi(i):
+                    msg += f'\n\n📦 {rental_account_label(i)} | عدد الحسابات: {count}'
             rows+=b('إعادة إظهار اللعبة' if i in HIDDEN_RENTALS else 'حذف اللعبة',f'cat:{"restore" if i in HIDDEN_RENTALS else "delete"}:{i}')
             msg += '\n\n👤 الزبون الأساسي: '+rental_customer(i,'p')+'\n👤 الزبون الثانوي: '+rental_customer(i,'s')
             for slot,label,options in [('p','أساسي',(d1,d2)),('s','ثانوي',(d3,))]:
@@ -7109,7 +7324,7 @@ async def rental_handler(query, data, context):
             for slot,label in [('p','الأساسي'),('s','الثانوي')]:
                 if not rental_state(i,slot).startswith('🟢'): rows+=b(f'🔔 نبهني عند توفر {label}',f'rent:watch:{i}:{slot}')
             rows+=b('🔄 تحديث الحالة',f'rent:game:{i}')
-        rows+=b('رجوع للقائمة',f'rent:{"admin" if action=="manage" else "list"}:{0 if rental_is_bundle(i) else i//10}')
+        rows+=b('رجوع للقائمة',f'rent:{"admin" if action=="manage" else "list"}:{0 if rental_is_bundle(i) or action=="manage" else rental_public_page(i)}')
     await query.answer()
     try:
         await query.edit_message_text(msg,reply_markup=InlineKeyboardMarkup(rows))
