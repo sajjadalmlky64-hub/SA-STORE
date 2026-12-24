@@ -19,7 +19,7 @@ FUNCTIONS = {
     "rental_state", "rental_set", "coupon_price", "rental_offer_price",
     "rental_duration_options", "rental_dashboard_snapshot", "rental_handler",
     "loyalty_handler", "coupon_handler", "coupon_db", "rental_price_label",
-    "has_rental_sale",
+    "has_rental_sale", "coupon_discount",
 }
 
 class MultipleRentalAccounts(unittest.TestCase):
@@ -45,7 +45,8 @@ class MultipleRentalAccounts(unittest.TestCase):
                 CREATE TABLE rental_delivery(game INTEGER,slot TEXT,uid INTEGER,status TEXT,PRIMARY KEY(game,slot));
                 CREATE TABLE rental_customers(game INTEGER,slot TEXT,customer TEXT,PRIMARY KEY(game,slot));
                 CREATE TABLE loyalty_orders(id INTEGER PRIMARY KEY,uid INTEGER,game INTEGER,option INTEGER,price INTEGER,status TEXT);
-                CREATE TABLE coupon_requests(id INTEGER PRIMARY KEY,game INTEGER,option INTEGER,status TEXT);
+                CREATE TABLE coupon_requests(id INTEGER PRIMARY KEY,code TEXT,uid INTEGER,game INTEGER,option INTEGER,price INTEGER,discount INTEGER,status TEXT);
+                CREATE TABLE coupons(code TEXT PRIMARY KEY,uid INTEGER,kind TEXT,value INTEGER,status TEXT);
                 CREATE TABLE rental_watch(game INTEGER,slot TEXT,user INTEGER);
                 CREATE TABLE rental_notices(game INTEGER,slot TEXT,ends REAL,kind TEXT);
             """)
@@ -114,7 +115,8 @@ class MultipleRentalAccounts(unittest.TestCase):
         async def show(query,msg,rows):
             captured.append((msg,rows))
         self.ns.update(InlineKeyboardButton=Btn, InlineKeyboardMarkup=lambda rows: rows,
-                       show_rental_order_menu=show)
+                       show_rental_order_menu=show, save_rental_order_customer=lambda *args: None,
+                       payment_checkout_options=lambda *args: ("", []))
         class Query:
             def __init__(self,uid,data):
                 self.from_user=SimpleNamespace(id=uid)
@@ -122,11 +124,26 @@ class MultipleRentalAccounts(unittest.TestCase):
                 self.data=data
             async def answer(self,*args,**kwargs):
                 captured.append((args,kwargs))
-        ctx=SimpleNamespace()
+        async def send_message(*args,**kwargs): pass
+        ctx=SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
         asyncio.run(self.call("rental_handler",Query(2,"rent:game:0"),"rent:game:0",ctx))
         self.assertIn("متوفر (1)",captured[-1][0])
         asyncio.run(self.call("loyalty_handler",Query(2,"lo:options:0"),ctx))
         self.assertTrue(any("lo:request:3:0:" in b.callback_data for row in captured[-1][1] for b in row))
+        # Checkout is bound to the actual second copy, not the group parent.
+        asyncio.run(self.call("loyalty_handler",Query(2,"lo:request:3:0:10:13000"),ctx))
+        with sqlite3.connect(self.path) as c:
+            self.assertEqual(c.execute("SELECT uid,game,option,price FROM loyalty_orders WHERE status='pending'").fetchall(),[(2,3,0,13000)])
+            c.execute("INSERT INTO coupons VALUES('TEST',3,'percent',10,'available')")
+        asyncio.run(self.call("loyalty_handler",Query(3,"lo:request:3:1:15:17000"),ctx))
+        self.assertIn("قيد المراجعة",captured[-1][0][0])
+        asyncio.run(self.call("coupon_handler",Query(3,"cp:request:TEST:3:0"),ctx))
+        self.assertIn("قيد المراجعة",captured[-1][0][0])
+        with sqlite3.connect(self.path) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM loyalty_orders WHERE status='pending'").fetchone(),(1,))
+            self.assertEqual(c.execute("SELECT status FROM coupons WHERE code='TEST'").fetchone(),("available",))
+        asyncio.run(self.call("coupon_handler",Query(3,"cp:options:TEST:0"),ctx))
+        self.assertTrue(any("cp:request:TEST:0:2" == b.callback_data for row in captured[-1][1] for b in row))
         count=len(self.ns["RENTALS"])
         asyncio.run(self.call("rental_handler",Query(2,"rent:copyok:0:2"),"rent:copyok:0:2",ctx))
         self.assertEqual(len(self.ns["RENTALS"]),count)
