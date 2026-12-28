@@ -3398,6 +3398,106 @@ TRADE_CATEGORIES = {
     "psplus_ua": "🇺🇦 PS Plus أوكراني",
 }
 TRADE_LEGACY = "legacy"
+TRADE_GAMEPASS_PLAN = "Game Pass Ultimate — حساب جديد (تاجر)"
+TRADE_GAMEPASS_DURATIONS = (
+    "20 يوم", "شهرين", "70 يوم", "3 أشهر", "4 أشهر", "4 أشهر ونصف",
+    "6 أشهر", "8 أشهر", "10 أشهر", "12 شهر",
+)
+
+
+def trade_gamepass_offers(conn=None):
+    """Read the most recent owner-published pricing post; never fall back after hiding it."""
+    from hashlib import sha256
+    if conn is None:
+        with sqlite3.connect(DB_FILE) as c:
+            return trade_gamepass_offers(c)
+    candidates = conn.execute(
+        "SELECT id,body,visible FROM trade_posts WHERE category='ultimate' ORDER BY id DESC"
+    )
+    for pid, body, visible in candidates:
+        heading = (body.splitlines() or [""])[0]
+        if "Xbox Game Pass Ultimate" not in heading or "حساب جديد" not in heading:
+            continue
+        if not visible:
+            return {}
+        offers = {}
+        for line in body.splitlines()[1:]:
+            if "┃" not in line:
+                continue
+            m = re.fullmatch(r"\s*🟢\s*(.+?)\s*┃\s*([0-9,]+)\s*د\.ع\s*", line)
+            if not m:
+                return {}
+            duration, raw = m.groups()
+            digits = raw.replace(",","")
+            if not digits.isdecimal() or len(digits)>7:
+                return {}
+            price = int(digits)
+            if duration not in TRADE_GAMEPASS_DURATIONS or duration in offers or not 1<=price<=1000000:
+                return {}
+            offers[duration] = (sha256(f"{pid}|{duration}|{price}".encode()).hexdigest()[:16],price)
+        return {duration: offers[duration] for duration in TRADE_GAMEPASS_DURATIONS if duration in offers}
+    return {}
+
+
+def trade_gamepass_payment_options():
+    return {key:value for key,value in configured_rental_payments().items() if key != "asia"}
+
+
+def gp_plan_without_asia(plan):
+    return plan == TRADE_GAMEPASS_PLAN or plan in MOBILE_TOPUP_PLANS
+
+
+async def trade_gamepass_order(query, context, parts):
+    # This entry point is protected separately, in addition to the outer trade callback gate.
+    if query.message.chat.type != "private" or not trade_allowed(query.from_user.id):
+        await query.answer("القسم للتجار المعتمدين فقط.",show_alert=True)
+        return
+    uid=query.from_user.id
+    b=InlineKeyboardButton
+    if parts[1]=="order" and len(parts)==2:
+        offers=trade_gamepass_offers()
+        if not offers or not trade_gamepass_payment_options():
+            await query.answer("الطلب غير متاح حالياً، تواصل ويه الإدارة.",show_alert=True)
+            return
+        rows=[[b(f"🛒 {duration} — {price:,} د.ع",callback_data=f"trade:buy:{token}")]
+              for duration,(token,price) in offers.items()]
+        rows += [[b("📋 طلباتي",callback_data="gpord:mine")],
+                 [b("⬅️ رجوع للعروض",callback_data="trade:feed:ultimate:0")]]
+        await query.answer()
+        await query.message.reply_text("🟢 Game Pass Ultimate Xbox — حساب جديد\nاختار المدة بسعر التوريد. الدفع بدون رصيد آسيا.",
+                                      reply_markup=InlineKeyboardMarkup(rows),protect_content=True)
+        return
+    if parts[1]!="buy" or len(parts)!=3 or not re.fullmatch(r"[0-9a-f]{16}",parts[2]):
+        await query.answer("خيار غير صالح.",show_alert=True)
+        return
+    if not ADMIN_CHAT_ID or not trade_gamepass_payment_options():
+        await query.answer("الدفع مو متاح هسه، تواصل ويه الإدارة.",show_alert=True)
+        return
+    with sqlite3.connect(DB_FILE) as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not trade_owner(uid) and not c.execute("SELECT 1 FROM trade_members WHERE uid=?",(uid,)).fetchone():
+            c.rollback()
+            await query.answer("القسم للتجار المعتمدين فقط.",show_alert=True)
+            return
+        offer=next(((duration,price) for duration,(token,price) in trade_gamepass_offers(c).items() if token==parts[2]),None)
+        if offer is None:
+            c.rollback()
+            await query.answer("السعر قديم أو غير متاح، افتح قائمة الطلبات من جديد.",show_alert=True)
+            return
+        duration,price=offer
+        existing=c.execute(
+            "SELECT id FROM game_pass_orders WHERE uid=? AND plan=? AND duration=? AND "
+            "(state IN ('review','preparing') OR (state='awaiting_payment' AND (price=? OR method IS NOT NULL))) "
+            "ORDER BY id DESC LIMIT 1",(uid,TRADE_GAMEPASS_PLAN,duration,price)
+        ).fetchone()
+        oid=existing[0] if existing else c.execute(
+            "INSERT INTO game_pass_orders(uid,plan,duration,price,state) VALUES(?,?,?,?,'awaiting_payment')",
+            (uid,TRADE_GAMEPASS_PLAN,duration,price)
+        ).lastrowid
+        # No Asia quote is ever written for a wholesale checkout.
+    order=game_pass_order_get(oid,uid)
+    await query.answer()
+    await query.message.reply_text(game_pass_order_details(order),reply_markup=InlineKeyboardMarkup(game_pass_order_rows(order)),protect_content=True)
 
 
 def trade_category_label(category):
@@ -3492,6 +3592,8 @@ def trade_list(page, management, category):
         rows.append(nav)
     if management and category in TRADE_CATEGORIES:
         rows.insert(0, [b("➕ نشر عرض بهذا القسم", callback_data=f"trade:new:{category}")])
+    if not management and category=="ultimate" and trade_gamepass_offers():
+        rows.insert(0,[b("🛒 طلب Game Pass للتاجر",callback_data="trade:order")])
     rows.append([b("⬅️ رجوع للأقسام", callback_data=f"trade:{route}:0")])
     title = ("⚙️ إدارة " if management else "🏪 ") + trade_category_label(category)
     msg = title + (f"\nصفحة {page+1} من {last+1}\nاختار العرض حتى تشوف التفاصيل." if posts else "\nماكو عروض منشورة حالياً.")
@@ -3510,13 +3612,16 @@ async def trade_callback(query, context, data):
         await query.answer("خيار غير صالح.", show_alert=True)
         return
     action = parts[1]
-    if action not in ("feed", "view") and not owner:
+    if action not in ("feed", "view", "order", "buy") and not owner:
         await query.answer("غير مصرح.", show_alert=True)
         return
     context.user_data.pop("trade_input", None)
     if action not in ("publish", "discard"):
         context.user_data.pop("trade_draft", None)
     b = InlineKeyboardButton
+    if action in ("order","buy"):
+        await trade_gamepass_order(query,context,parts)
+        return
     back = [[b("⬅️ رجوع للإدارة", callback_data="trade:admin")]]
     if action == "admin" and len(parts) == 2:
         rows = [[b("➕ إضافة تاجر بالـ ID", callback_data="trade:add")],
@@ -3605,6 +3710,8 @@ async def trade_callback(query, context, data):
             greeting=quote(f"السلام عليكم، أريد أستفسر عن عرض التجار #{pid}.")
             rows=[[b("💬 اطلب / استفسر",url=f"{ORDER_URL}?text={greeting}")],
                   [b("⬅️ رجوع للعروض",callback_data=f"trade:feed:{category}:{page}")]]
+            if category=="ultimate" and trade_gamepass_offers():
+                rows.insert(0,[b("🛒 طلب Game Pass داخل البوت",callback_data="trade:order")])
         # Send private protected content, without editing a possibly forwarded public message.
         await query.answer()
         if photo:
@@ -5812,8 +5919,9 @@ def payment_method_amount(kind, order_id, method, base):
 
 def payment_checkout_options(kind, order_id):
     options = configured_rental_payments()
-    is_pubg = kind == "gp" and pubg_order_player(order_id) is not None
-    if is_pubg:
+    gp_order = game_pass_order_get(order_id) if kind == "gp" else None
+    blocked_asia = kind == "gp" and (pubg_order_player(order_id) is not None or (gp_order and gp_plan_without_asia(gp_order[2])))
+    if blocked_asia:
         options = {key: value for key, value in options.items() if key != "asia"}
         if not options:
             return "الدفع لهالطلب مو متاح هسه. تواصل ويه الإدارة.", [[InlineKeyboardButton("💬 تواصل ويه الإدارة", url=ORDER_URL)]]
@@ -6013,6 +6121,8 @@ def sale_order_status(plan, state):
 
 
 def subscription_order_ref(oid, plan):
+    if plan == TRADE_GAMEPASS_PLAN:
+        return f"TGP-{oid}"
     if plan == PUBG_TOPUP_PLAN:
         return f"#{oid}"
     if plan == LUDO_TOPUP_PLAN:
@@ -6375,6 +6485,9 @@ def manual_supplier_order_text(order):
     oid, _, plan, duration, _, state, _, _, _ = order
     if state != "preparing" or is_store_card(plan) or plan in MOBILE_TOPUP_PLANS:
         return None
+    if plan == TRADE_GAMEPASS_PLAN:
+        return (f"📦 طلب تجهيز SA STORE | {subscription_order_ref(oid, plan)}\n"
+                f"Game Pass Ultimate — حساب جديد\nالمدة: {duration}\nدفعة الزبون مؤكدة من سجاد.")
     with sqlite3.connect(DB_FILE) as c:
         allowed = any(
             category not in STORE_CARD_CATEGORIES and (plan, duration) == (catalog_plan, catalog_duration)
@@ -6986,7 +7099,8 @@ async def game_pass_payment_proof(update, context, oid):
     uid = update.effective_user.id
     photo = update.message.photo[-1].file_id
     method = chosen_payment_method("gp", oid, uid)
-    if method == "asia" and pubg_order_player(oid) is not None:
+    order = game_pass_order_get(oid,uid)
+    if method == "asia" and (pubg_order_player(oid) is not None or (order and gp_plan_without_asia(order[2]))):
         method = None
     with sqlite3.connect(DB_FILE) as c:
         changed = c.execute(
@@ -7034,7 +7148,7 @@ async def payment_method_callback(query, context, data):
     uid = query.from_user.id
     order = pending_payment_order(kind, order_id, uid)
     method = configured_rental_payments().get(key)
-    if not order or not method or (kind == "gp" and order[0] in MOBILE_TOPUP_PLANS and key == "asia"):
+    if not order or not method or (kind == "gp" and gp_plan_without_asia(order[0]) and key == "asia"):
         await query.answer("الطلب أو طريقة الدفع مو متاحة حالياً", show_alert=True)
         return
     label, number = method
@@ -7106,8 +7220,8 @@ async def payment_proof_prompt(query, context, data):
         return
     chosen = chosen_payment_method(kind, order_id, uid)
     key = parts[3] if len(parts) == 4 else None
-    if kind == "gp" and order[0] in MOBILE_TOPUP_PLANS and key == "asia":
-        await query.answer("رصيد آسيا غير متاح لشحن ألعاب الموبايل.", show_alert=True)
+    if kind == "gp" and gp_plan_without_asia(order[0]) and (key == "asia" or chosen == "asia"):
+        await query.answer("رصيد آسيا غير متاح لهالطلب.", show_alert=True)
         return
     if key is None and configured_rental_payments():
         _, rows = payment_checkout_options(kind, order_id)
