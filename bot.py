@@ -3393,6 +3393,17 @@ def trade_nav_rows(uid, chat_type):
     return rows
 
 
+TRADE_CATEGORIES = {
+    "ultimate": "🟢 Game Pass Ultimate Xbox",
+    "psplus_ua": "🇺🇦 PS Plus أوكراني",
+}
+TRADE_LEGACY = "legacy"
+
+
+def trade_category_label(category):
+    return TRADE_CATEGORIES.get(category, "📂 عروض سابقة")
+
+
 def trade_init(cursor):
     cursor.execute("""CREATE TABLE IF NOT EXISTS trade_members (
         uid INTEGER PRIMARY KEY CHECK(uid > 0),
@@ -3405,6 +3416,34 @@ def trade_init(cursor):
         visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN (0,1)),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )""")
+    if "category" not in {row[1] for row in cursor.execute("PRAGMA table_info(trade_posts)")}:
+        cursor.execute("ALTER TABLE trade_posts ADD COLUMN category TEXT NOT NULL DEFAULT 'legacy'")
+    cursor.execute("CREATE INDEX IF NOT EXISTS trade_posts_category ON trade_posts(category,visible,id)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS trade_seed_migrations (key TEXT PRIMARY KEY)")
+    # Optional one-time merchant posts supplied privately on the deployment service.
+    # Never put actual wholesale prices or private offers in the public repository.
+    try:
+        seeds = json.loads(os.getenv("TRADE_BOOTSTRAP_POSTS_JSON", "[]"))
+    except (ValueError, TypeError):
+        seeds = []
+        print("Invalid private trade bootstrap configuration.", flush=True)
+    if isinstance(seeds, list):
+        for seed in seeds:
+            if not isinstance(seed,dict):
+                continue
+            key, category, body = seed.get("key"), seed.get("category"), seed.get("body")
+            if not isinstance(key,str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",key) or not isinstance(category,str) or category not in TRADE_CATEGORIES or not isinstance(body,str) or not body.strip() or len(body.encode("utf-16-le"))//2>4096:
+                continue
+            if cursor.execute("SELECT 1 FROM trade_seed_migrations WHERE key=?", (key,)).fetchone():
+                continue
+            # Preserve manually posted copies (and their existing visibility).
+            existing = cursor.execute("SELECT id,category FROM trade_posts WHERE body=? AND photo IS NULL AND category IN (?,?) ORDER BY id LIMIT 1", (body,category,TRADE_LEGACY)).fetchone()
+            if existing:
+                if existing[1]==TRADE_LEGACY:
+                    cursor.execute("UPDATE trade_posts SET category=? WHERE id=?", (category,existing[0]))
+            else:
+                cursor.execute("INSERT INTO trade_posts(body,category) VALUES(?,?)",(body,category))
+            cursor.execute("INSERT INTO trade_seed_migrations(key) VALUES(?)",(key,))
 
 
 def trade_clear(context):
@@ -3412,15 +3451,32 @@ def trade_clear(context):
     context.user_data.pop("trade_draft", None)
 
 
-def trade_list(page, management):
-    where = "" if management else " WHERE visible=1"
+def trade_category_menu(management=False, choosing=False):
+    b = InlineKeyboardButton
+    route = "new" if choosing else ("posts" if management else "feed")
+    rows = [[b(label, callback_data=f"trade:{route}:{key}" if choosing else f"trade:{route}:{key}:0")]
+            for key,label in TRADE_CATEGORIES.items()]
+    if not choosing:
+        where = "" if management else " AND visible=1"
+        with sqlite3.connect(DB_FILE) as c:
+            legacy = c.execute("SELECT 1 FROM trade_posts WHERE category=?" + where + " LIMIT 1", (TRADE_LEGACY,)).fetchone()
+        if legacy:
+            rows.append([b(trade_category_label(TRADE_LEGACY),callback_data=f"trade:{route}:{TRADE_LEGACY}:0")])
+    if management and not choosing:
+        rows.insert(0, [b("➕ نشر عرض جديد",callback_data="trade:new")])
+    rows.append([b("⬅️ رجوع",callback_data="trade:posts:0" if choosing else ("trade:admin" if management else "platform:choose"))])
+    return rows
+
+
+def trade_list(page, management, category):
+    where = " WHERE category=?" + ("" if management else " AND visible=1")
     route = "posts" if management else "feed"
     with sqlite3.connect(DB_FILE) as c:
-        count = c.execute("SELECT COUNT(*) FROM trade_posts" + where).fetchone()[0]
+        count = c.execute("SELECT COUNT(*) FROM trade_posts" + where,(category,)).fetchone()[0]
         last = max(0, (count-1)//7)
         page = min(page, last)
         posts = c.execute("SELECT id,visible,created_at FROM trade_posts" + where +
-                          " ORDER BY id DESC LIMIT 7 OFFSET ?", (page*7,)).fetchall()
+                          " ORDER BY id DESC LIMIT 7 OFFSET ?", (category,page*7)).fetchall()
     b = InlineKeyboardButton
     rows = []
     for pid, visible, date in posts:
@@ -3429,15 +3485,15 @@ def trade_list(page, management):
         rows.append([b(f"{mark}عرض #{pid} | {date[:10]}", callback_data=f"trade:{action}:{pid}:{page}")])
     nav = []
     if page:
-        nav.append(b("⬅️ السابق", callback_data=f"trade:{route}:{page-1}"))
+        nav.append(b("⬅️ السابق", callback_data=f"trade:{route}:{category}:{page-1}"))
     if page < last:
-        nav.append(b("التالي ➡️", callback_data=f"trade:{route}:{page+1}"))
+        nav.append(b("التالي ➡️", callback_data=f"trade:{route}:{category}:{page+1}"))
     if nav:
         rows.append(nav)
-    if management:
-        rows.insert(0, [b("➕ نشر عرض جديد", callback_data="trade:new")])
-    rows.append([b("⬅️ رجوع", callback_data="trade:admin" if management else "platform:choose")])
-    title = "⚙️ إدارة عروض التجار" if management else "🏪 عروض التوريد الخاصة بالتجار"
+    if management and category in TRADE_CATEGORIES:
+        rows.insert(0, [b("➕ نشر عرض بهذا القسم", callback_data=f"trade:new:{category}")])
+    rows.append([b("⬅️ رجوع للأقسام", callback_data=f"trade:{route}:0")])
+    title = ("⚙️ إدارة " if management else "🏪 ") + trade_category_label(category)
     msg = title + (f"\nصفحة {page+1} من {last+1}\nاختار العرض حتى تشوف التفاصيل." if posts else "\nماكو عروض منشورة حالياً.")
     return msg, rows
 
@@ -3471,7 +3527,10 @@ async def trade_callback(query, context, data):
         await show_rental_order_menu(query, "⚙️ إدارة التجار\nالدخول حصراً بالـ ID المعتمد. المنشورات ما تنرسل للزبائن.", rows)
         return
     if action in ("feed", "posts") and len(parts) == 3 and re.fullmatch(r"[0-9]{1,6}", parts[2]):
-        msg, rows = trade_list(int(parts[2]), action == "posts")
+        await show_rental_order_menu(query, "🏪 اختار قسم عروض التجار:", trade_category_menu(action == "posts"))
+        return
+    if action in ("feed", "posts") and len(parts) == 4 and (parts[2] in TRADE_CATEGORIES or parts[2] == TRADE_LEGACY) and re.fullmatch(r"[0-9]{1,6}",parts[3]):
+        msg, rows = trade_list(int(parts[3]), action == "posts", parts[2])
         await show_rental_order_menu(query, msg, rows)
         return
     if action == "members" and len(parts) == 3 and re.fullmatch(r"[0-9]{1,6}", parts[2]):
@@ -3500,22 +3559,26 @@ async def trade_callback(query, context, data):
                 c.execute("DELETE FROM trade_members WHERE uid=?", (mid,))
             await show_rental_order_menu(query, "تم إلغاء صلاحية التاجر؛ ما يقدر يفتح عروض جديدة.", [[b("رجوع للتجار",callback_data=f"trade:members:{page}")]]+back)
         return
-    if action in ("add","new") and len(parts)==2:
+    if action == "new" and len(parts)==2:
+        await show_rental_order_menu(query, "اختار القسم اللي تريد تنشر بيه:", trade_category_menu(management=True,choosing=True))
+        return
+    if (action=="add" and len(parts)==2) or (action=="new" and len(parts)==3 and parts[2] in TRADE_CATEGORIES):
+        category = parts[2] if action=="new" else None
         prompt_text = ("رد على هذه الرسالة بالـ ID الرقمي للتاجر فقط. يقدر يعرف الـ ID من أمر /id.\nللإلغاء: /start."
-                       if action=="add" else "رد على هذه الرسالة بنص العرض أو صورة مع وصف. راح يطلعلك تأكيد قبل النشر داخل القسم فقط.\nللإلغاء: /start.")
+                       if action=="add" else f"{trade_category_label(category)}\nرد على هذه الرسالة بنص العرض أو صورة مع وصف. راح يطلعلك تأكيد قبل النشر داخل القسم فقط.\nللإلغاء: /start.")
         await query.answer()
         prompt = await query.message.reply_text(prompt_text, reply_markup=ForceReply())
-        context.user_data["trade_input"] = (action, prompt.message_id)
+        context.user_data["trade_input"] = (action, prompt.message_id, category)
         return
     if action in ("publish","discard") and len(parts)==3 and re.fullmatch(r"[0-9]{1,12}",parts[2]):
         draft = context.user_data.get("trade_draft")
-        if not draft or draft[0] != int(parts[2]):
+        if not draft or len(draft)!=4 or draft[0] != int(parts[2]) or draft[3] not in TRADE_CATEGORIES:
             await query.answer("المسودة انتهت؛ أضف العرض من جديد.", show_alert=True)
             return
         if action == "publish":
             with sqlite3.connect(DB_FILE) as c:
-                pid = c.execute("INSERT INTO trade_posts(body,photo) VALUES(?,?)", (draft[1],draft[2])).lastrowid
-            msg=f"✅ تم نشر العرض #{pid} داخل قسم التجار فقط، بدون إرسال جماعي."
+                pid = c.execute("INSERT INTO trade_posts(body,photo,category) VALUES(?,?,?)", (draft[1],draft[2],draft[3])).lastrowid
+            msg=f"✅ تم نشر العرض #{pid} داخل قسم {trade_category_label(draft[3])} للتجار فقط، بدون إرسال جماعي."
         else:
             msg="تم إلغاء المسودة."
         context.user_data.pop("trade_draft",None)
@@ -3524,24 +3587,24 @@ async def trade_callback(query, context, data):
     if action in ("view","review","hide","show") and len(parts)==4 and re.fullmatch(r"[1-9][0-9]{0,17}",parts[2]) and re.fullmatch(r"[0-9]{1,6}",parts[3]):
         pid,page=int(parts[2]),int(parts[3])
         with sqlite3.connect(DB_FILE) as c:
-            post=c.execute("SELECT body,photo,visible FROM trade_posts WHERE id=?",(pid,)).fetchone()
+            post=c.execute("SELECT body,photo,visible,category FROM trade_posts WHERE id=?",(pid,)).fetchone()
         if not post or (action=="view" and not post[2]):
             await query.answer("العرض غير متاح.",show_alert=True)
             return
         if action in ("hide","show"):
             with sqlite3.connect(DB_FILE) as c:
                 c.execute("UPDATE trade_posts SET visible=? WHERE id=?", (int(action=="show"),pid))
-            msg,rows = trade_list(page,True)
+            msg,rows = trade_list(page,True,post[3])
             await show_rental_order_menu(query,msg,rows)
             return
-        body,photo,visible=post
+        body,photo,visible,category=post
         if action=="review":
             rows=[[b("إخفاء العرض" if visible else "إظهار العرض",callback_data=f"trade:{'hide' if visible else 'show'}:{pid}:{page}")],
-                  [b("⬅️ رجوع للمنشورات",callback_data=f"trade:posts:{page}")]]
+                  [b("⬅️ رجوع للمنشورات",callback_data=f"trade:posts:{category}:{page}")]]
         else:
             greeting=quote(f"السلام عليكم، أريد أستفسر عن عرض التجار #{pid}.")
             rows=[[b("💬 اطلب / استفسر",url=f"{ORDER_URL}?text={greeting}")],
-                  [b("⬅️ رجوع للعروض",callback_data=f"trade:feed:{page}")]]
+                  [b("⬅️ رجوع للعروض",callback_data=f"trade:feed:{category}:{page}")]]
         # Send private protected content, without editing a possibly forwarded public message.
         await query.answer()
         if photo:
@@ -3576,6 +3639,11 @@ async def trade_board_input(update, context):
         await m.reply_text(f"✅ التاجر {mid} معتمد. يظهر القسم عند /start.",reply_markup=InlineKeyboardMarkup([[b("إدارة التجار",callback_data="trade:admin")]]))
         raise ApplicationHandlerStop
     if action=="new":
+        category = pending[2] if len(pending)==3 else None
+        if category not in TRADE_CATEGORIES:
+            context.user_data.pop("trade_input",None)
+            await m.reply_text("أعد اختيار قسم العرض من إدارة التجار.")
+            raise ApplicationHandlerStop
         photo=m.photo[-1].file_id if m.photo else None
         body=(m.caption or "") if photo else (m.text or "").strip()
         if not photo and not body:
@@ -3585,8 +3653,8 @@ async def trade_board_input(update, context):
             await m.reply_text("النص طويل؛ اختصره ورد على الرسالة الأصلية.")
             raise ApplicationHandlerStop
         context.user_data.pop("trade_input",None)
-        context.user_data["trade_draft"]=(m.message_id,body,photo)
-        await m.reply_text("راجع رسالتك أعلاه. تأكيد النشر يخليها داخل قسم التجار فقط، مو نشر جماعي.",
+        context.user_data["trade_draft"]=(m.message_id,body,photo,category)
+        await m.reply_text(f"راجع رسالتك أعلاه. تأكيد النشر داخل {trade_category_label(category)} للتجار فقط، مو نشر جماعي.",
                            reply_markup=InlineKeyboardMarkup([[b("✅ نشر للتجار فقط",callback_data=f"trade:publish:{m.message_id}"),b("إلغاء",callback_data=f"trade:discard:{m.message_id}")]]))
         raise ApplicationHandlerStop
 
