@@ -239,6 +239,7 @@ def init_database():
     )""")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_payment_choices (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, method TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
     cursor.execute("CREATE TABLE IF NOT EXISTS rental_order_customer_names (kind TEXT NOT NULL, order_id INTEGER NOT NULL, uid INTEGER NOT NULL, display_name TEXT NOT NULL, PRIMARY KEY(kind,order_id,uid))")
+    trade_init(cursor)
     connection.commit()
     connection.close()
 
@@ -3371,6 +3372,226 @@ async def steam_catalog_input(update, context):
     raise ApplicationHandlerStop
 
 
+# Private wholesale board: permission is checked for every request, not just menu visibility.
+def trade_owner(uid):
+    return bool(ADMIN_CHAT_ID and str(uid) == str(ADMIN_CHAT_ID))
+
+
+def trade_allowed(uid):
+    if trade_owner(uid):
+        return True
+    with sqlite3.connect(DB_FILE) as c:
+        return c.execute("SELECT 1 FROM trade_members WHERE uid=?", (uid,)).fetchone() is not None
+
+
+def trade_nav_rows(uid, chat_type):
+    if chat_type != "private" or not trade_allowed(uid):
+        return []
+    rows = [[InlineKeyboardButton("🏪 عروض التجار", callback_data="trade:feed:0")]]
+    if trade_owner(uid):
+        rows.append([InlineKeyboardButton("⚙️ إدارة التجار", callback_data="trade:admin")])
+    return rows
+
+
+def trade_init(cursor):
+    cursor.execute("""CREATE TABLE IF NOT EXISTS trade_members (
+        uid INTEGER PRIMARY KEY CHECK(uid > 0),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    cursor.execute("""CREATE TABLE IF NOT EXISTS trade_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        body TEXT NOT NULL,
+        photo TEXT,
+        visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN (0,1)),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+
+def trade_clear(context):
+    context.user_data.pop("trade_input", None)
+    context.user_data.pop("trade_draft", None)
+
+
+def trade_list(page, management):
+    where = "" if management else " WHERE visible=1"
+    route = "posts" if management else "feed"
+    with sqlite3.connect(DB_FILE) as c:
+        count = c.execute("SELECT COUNT(*) FROM trade_posts" + where).fetchone()[0]
+        last = max(0, (count-1)//7)
+        page = min(page, last)
+        posts = c.execute("SELECT id,visible,created_at FROM trade_posts" + where +
+                          " ORDER BY id DESC LIMIT 7 OFFSET ?", (page*7,)).fetchall()
+    b = InlineKeyboardButton
+    rows = []
+    for pid, visible, date in posts:
+        mark = ("🟢 " if visible else "⚪ ") if management else ""
+        action = "review" if management else "view"
+        rows.append([b(f"{mark}عرض #{pid} | {date[:10]}", callback_data=f"trade:{action}:{pid}:{page}")])
+    nav = []
+    if page:
+        nav.append(b("⬅️ السابق", callback_data=f"trade:{route}:{page-1}"))
+    if page < last:
+        nav.append(b("التالي ➡️", callback_data=f"trade:{route}:{page+1}"))
+    if nav:
+        rows.append(nav)
+    if management:
+        rows.insert(0, [b("➕ نشر عرض جديد", callback_data="trade:new")])
+    rows.append([b("⬅️ رجوع", callback_data="trade:admin" if management else "platform:choose")])
+    title = "⚙️ إدارة عروض التجار" if management else "🏪 عروض التوريد الخاصة بالتجار"
+    msg = title + (f"\nصفحة {page+1} من {last+1}\nاختار العرض حتى تشوف التفاصيل." if posts else "\nماكو عروض منشورة حالياً.")
+    return msg, rows
+
+
+async def trade_callback(query, context, data):
+    # Fail closed for all forged callbacks, old buttons and group chats.
+    if not query.message or query.message.chat.type != "private" or not trade_allowed(query.from_user.id):
+        await query.answer("القسم للتجار المعتمدين فقط.", show_alert=True)
+        return
+    uid = query.from_user.id
+    owner = trade_owner(uid)
+    parts = data.split(":")
+    if len(parts) < 2:
+        await query.answer("خيار غير صالح.", show_alert=True)
+        return
+    action = parts[1]
+    if action not in ("feed", "view") and not owner:
+        await query.answer("غير مصرح.", show_alert=True)
+        return
+    context.user_data.pop("trade_input", None)
+    if action not in ("publish", "discard"):
+        context.user_data.pop("trade_draft", None)
+    b = InlineKeyboardButton
+    back = [[b("⬅️ رجوع للإدارة", callback_data="trade:admin")]]
+    if action == "admin" and len(parts) == 2:
+        rows = [[b("➕ إضافة تاجر بالـ ID", callback_data="trade:add")],
+                [b("👥 قائمة التجار / إزالة", callback_data="trade:members:0")],
+                [b("📝 إدارة المنشورات", callback_data="trade:posts:0")],
+                [b("👁 معاينة قسم التجار", callback_data="trade:feed:0")],
+                [b("⬅️ القائمة الرئيسية", callback_data="platform:choose")]]
+        await show_rental_order_menu(query, "⚙️ إدارة التجار\nالدخول حصراً بالـ ID المعتمد. المنشورات ما تنرسل للزبائن.", rows)
+        return
+    if action in ("feed", "posts") and len(parts) == 3 and re.fullmatch(r"[0-9]{1,6}", parts[2]):
+        msg, rows = trade_list(int(parts[2]), action == "posts")
+        await show_rental_order_menu(query, msg, rows)
+        return
+    if action == "members" and len(parts) == 3 and re.fullmatch(r"[0-9]{1,6}", parts[2]):
+        page = int(parts[2])
+        with sqlite3.connect(DB_FILE) as c:
+            count = c.execute("SELECT COUNT(*) FROM trade_members").fetchone()[0]
+            last = max(0,(count-1)//10)
+            page = min(page,last)
+            members = c.execute("SELECT uid FROM trade_members ORDER BY uid LIMIT 10 OFFSET ?", (page*10,)).fetchall()
+        rows = [[b(f"إزالة {mid}", callback_data=f"trade:remove:{mid}:{page}")] for (mid,) in members]
+        nav = []
+        if page:
+            nav.append(b("⬅️ السابق", callback_data=f"trade:members:{page-1}"))
+        if page < last:
+            nav.append(b("التالي ➡️", callback_data=f"trade:members:{page+1}"))
+        if nav:
+            rows.append(nav)
+        await show_rental_order_menu(query, f"👥 التجار المعتمدون: {count}\nاختار ID لإلغاء صلاحية صاحبه.", rows+back)
+        return
+    if action in ("remove", "revoke") and len(parts) == 4 and re.fullmatch(r"[1-9][0-9]{0,15}",parts[2]) and re.fullmatch(r"[0-9]{1,6}",parts[3]):
+        mid,page = int(parts[2]),int(parts[3])
+        if action == "remove":
+            await show_rental_order_menu(query, f"إلغاء صلاحية التاجر {mid}؟", [[b("✅ تأكيد الإزالة",callback_data=f"trade:revoke:{mid}:{page}")],[b("إلغاء",callback_data=f"trade:members:{page}")]])
+        else:
+            with sqlite3.connect(DB_FILE) as c:
+                c.execute("DELETE FROM trade_members WHERE uid=?", (mid,))
+            await show_rental_order_menu(query, "تم إلغاء صلاحية التاجر؛ ما يقدر يفتح عروض جديدة.", [[b("رجوع للتجار",callback_data=f"trade:members:{page}")]]+back)
+        return
+    if action in ("add","new") and len(parts)==2:
+        prompt_text = ("رد على هذه الرسالة بالـ ID الرقمي للتاجر فقط. يقدر يعرف الـ ID من أمر /id.\nللإلغاء: /start."
+                       if action=="add" else "رد على هذه الرسالة بنص العرض أو صورة مع وصف. راح يطلعلك تأكيد قبل النشر داخل القسم فقط.\nللإلغاء: /start.")
+        await query.answer()
+        prompt = await query.message.reply_text(prompt_text, reply_markup=ForceReply())
+        context.user_data["trade_input"] = (action, prompt.message_id)
+        return
+    if action in ("publish","discard") and len(parts)==3 and re.fullmatch(r"[0-9]{1,12}",parts[2]):
+        draft = context.user_data.get("trade_draft")
+        if not draft or draft[0] != int(parts[2]):
+            await query.answer("المسودة انتهت؛ أضف العرض من جديد.", show_alert=True)
+            return
+        if action == "publish":
+            with sqlite3.connect(DB_FILE) as c:
+                pid = c.execute("INSERT INTO trade_posts(body,photo) VALUES(?,?)", (draft[1],draft[2])).lastrowid
+            msg=f"✅ تم نشر العرض #{pid} داخل قسم التجار فقط، بدون إرسال جماعي."
+        else:
+            msg="تم إلغاء المسودة."
+        context.user_data.pop("trade_draft",None)
+        await show_rental_order_menu(query,msg,[[b("إدارة المنشورات",callback_data="trade:posts:0")]]+back)
+        return
+    if action in ("view","review","hide","show") and len(parts)==4 and re.fullmatch(r"[1-9][0-9]{0,17}",parts[2]) and re.fullmatch(r"[0-9]{1,6}",parts[3]):
+        pid,page=int(parts[2]),int(parts[3])
+        with sqlite3.connect(DB_FILE) as c:
+            post=c.execute("SELECT body,photo,visible FROM trade_posts WHERE id=?",(pid,)).fetchone()
+        if not post or (action=="view" and not post[2]):
+            await query.answer("العرض غير متاح.",show_alert=True)
+            return
+        if action in ("hide","show"):
+            with sqlite3.connect(DB_FILE) as c:
+                c.execute("UPDATE trade_posts SET visible=? WHERE id=?", (int(action=="show"),pid))
+            msg,rows = trade_list(page,True)
+            await show_rental_order_menu(query,msg,rows)
+            return
+        body,photo,visible=post
+        if action=="review":
+            rows=[[b("إخفاء العرض" if visible else "إظهار العرض",callback_data=f"trade:{'hide' if visible else 'show'}:{pid}:{page}")],
+                  [b("⬅️ رجوع للمنشورات",callback_data=f"trade:posts:{page}")]]
+        else:
+            greeting=quote(f"السلام عليكم، أريد أستفسر عن عرض التجار #{pid}.")
+            rows=[[b("💬 اطلب / استفسر",url=f"{ORDER_URL}?text={greeting}")],
+                  [b("⬅️ رجوع للعروض",callback_data=f"trade:feed:{page}")]]
+        # Send private protected content, without editing a possibly forwarded public message.
+        await query.answer()
+        if photo:
+            await query.message.reply_photo(photo,caption=body or None,reply_markup=InlineKeyboardMarkup(rows),protect_content=True)
+        else:
+            await query.message.reply_text(body,reply_markup=InlineKeyboardMarkup(rows),protect_content=True)
+        return
+    await query.answer("خيار غير صالح.", show_alert=True)
+
+
+async def trade_board_input(update, context):
+    pending=context.user_data.get("trade_input")
+    if not pending or not update.effective_chat or update.effective_chat.type!="private" or not trade_owner(update.effective_user.id):
+        return
+    m=update.message
+    if not m or not is_reply_to_rental_prompt(m,pending[1]):
+        return
+    action=pending[0]
+    b=InlineKeyboardButton
+    if action=="add":
+        value=(m.text or "").strip()
+        if not re.fullmatch(r"[0-9]{1,16}",value) or not 0<int(value)<2**52:
+            await m.reply_text("أرسل ID رقمي صحيح بالرد على الرسالة الأصلية.")
+            raise ApplicationHandlerStop
+        mid=int(value)
+        if trade_owner(mid):
+            await m.reply_text("هذا ID الإدارة، صلاحيتك موجودة أصلاً.")
+            raise ApplicationHandlerStop
+        with sqlite3.connect(DB_FILE) as c:
+            c.execute("INSERT OR IGNORE INTO trade_members(uid) VALUES(?)",(mid,))
+        context.user_data.pop("trade_input",None)
+        await m.reply_text(f"✅ التاجر {mid} معتمد. يظهر القسم عند /start.",reply_markup=InlineKeyboardMarkup([[b("إدارة التجار",callback_data="trade:admin")]]))
+        raise ApplicationHandlerStop
+    if action=="new":
+        photo=m.photo[-1].file_id if m.photo else None
+        body=(m.caption or "") if photo else (m.text or "").strip()
+        if not photo and not body:
+            await m.reply_text("أرسل نص العرض أو صورة مع وصف.")
+            raise ApplicationHandlerStop
+        if len(body.encode("utf-16-le"))//2 > (1024 if photo else 4096):
+            await m.reply_text("النص طويل؛ اختصره ورد على الرسالة الأصلية.")
+            raise ApplicationHandlerStop
+        context.user_data.pop("trade_input",None)
+        context.user_data["trade_draft"]=(m.message_id,body,photo)
+        await m.reply_text("راجع رسالتك أعلاه. تأكيد النشر يخليها داخل قسم التجار فقط، مو نشر جماعي.",
+                           reply_markup=InlineKeyboardMarkup([[b("✅ نشر للتجار فقط",callback_data=f"trade:publish:{m.message_id}"),b("إلغاء",callback_data=f"trade:discard:{m.message_id}")]]))
+        raise ApplicationHandlerStop
+
+
+
 def broadcast_menu_button():
     return InlineKeyboardButton("📢 نشر جماعي", callback_data="cat:broadcast")
 
@@ -3383,6 +3604,7 @@ async def start(
         return
 
     await contest_join(update, context)
+    trade_clear(context)
     if context.user_data.get("catalog_input", (None,))[0] == "broadcast":
         context.user_data.pop("catalog_input", None)
     context.user_data.pop("broadcast_draft", None)
@@ -3404,6 +3626,7 @@ async def start(
         [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
     ]
     buttons.append([steam_nav_button()])
+    buttons.extend(trade_nav_rows(update.effective_user.id, update.effective_chat.type))
     if update.effective_chat.type == "private":
         buttons.append([InlineKeyboardButton("📱 شحن ألعاب الموبايل", callback_data="pubg:menu")])
     context.user_data.pop("pubg_input", None)
@@ -5574,6 +5797,7 @@ async def payment_admin_callback(query, context, data):
 
 
 async def store_admin_text_inputs(update, context):
+    await trade_board_input(update, context)
     await pubg_player_input(update, context)
     await steam_catalog_input(update, context)
     await subscription_delivery_input(update, context)
@@ -7343,6 +7567,8 @@ async def button_handler(
         return
 
     data = query.data or ""
+    if not data.startswith("trade:"):
+        trade_clear(context)
     context.user_data.pop("clash_skin_input", None)
     if data.startswith("cskin:"):
         await clash_skin_callback(query, context, data)
@@ -7368,6 +7594,13 @@ async def button_handler(
         return
     context.user_data.pop("pubg_input", None)
     context.user_data.pop("pubg_confirmation", None)
+
+    if data.startswith("trade:"):
+        context.user_data.pop("catalog_input", None)
+        context.user_data.pop("broadcast_draft", None)
+        context.user_data.pop("payment_proof_input", None)
+        await trade_callback(query, context, data)
+        return
 
     if data.startswith("steam:"):
         await steam_catalog_callback(query, context, data)
@@ -7425,6 +7658,7 @@ async def button_handler(
                 [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
                 [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
                 [steam_nav_button()],
+                *trade_nav_rows(query.from_user.id, query.message.chat.type),
             ])
         )
         return
@@ -8737,6 +8971,7 @@ def main():
     application.add_handler(MessageHandler(filters.ALL, audience_track), group=-3)
     application.add_handler(CallbackQueryHandler(audience_track), group=-3)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, store_admin_text_inputs), group=-4)
+    application.add_handler(MessageHandler(filters.PHOTO, trade_board_input), group=-4)
     application.add_handler(CommandHandler("subs", subscriptions_command))
     application.add_handler(CommandHandler("payment_methods", payment_admin_command))
     application.add_handler(CommandHandler(["supplier_forward_on", "supplier_forward_off"], supplier_forward_control))
