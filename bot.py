@@ -3793,6 +3793,7 @@ async def start(
     context.user_data.pop("platform", None)
     context.user_data.pop("rental_customer_input", None)
     context.user_data.pop("rental_days_input", None)
+    context.user_data.pop("rental_search_prompt", None)
     context.user_data.pop("payment_proof_input", None)
     context.user_data.pop("payment_config_input", None)
 
@@ -4338,6 +4339,9 @@ async def handle_message(
             c.execute('INSERT OR REPLACE INTO rental_customers(game,slot,customer) VALUES(?,?,?)',(i,slot,text))
         context.user_data.pop('rental_customer_input',None)
         await update.message.reply_text('تم حفظ معلومات الزبون: '+text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('رجوع للإدارة',callback_data=f'rent:manage:{i}')]]))
+        return
+
+    if await rental_search_reply(update, context, text):
         return
 
     if await store_help_reply(update,context,text):
@@ -5090,6 +5094,98 @@ def rental_is_multi(i):
 def rental_public_ids():
     return [i for i in range(len(RENTALS))
             if rental_group_root(i) == i and rental_group_members(i)]
+
+
+def rental_search_normalize(text):
+    q = store_help_normalize(text)
+    aliases = (
+        (r'\b(?:سبايدر\s?مان|سبيدر\s?مان|spiderman)\b', 'spider man'),
+        (r'\b(?:ريزدنت|رزدنت|ريزيدنت)(?:\s+ايفل)?\b', 'resident evil'),
+        (r'\b(?:سايلنت|سيلنت)\s+هيل\b', 'silent hill'),
+        (r'\b(?:قوست|غوست|كوست|شبح)\b', 'ghost'),
+        (r'\b(?:كود|cod)\b', 'call of duty'),
+        (r'\b(?:قراند|جراند|غراند|gta)\b', 'grand theft auto'),
+        (r'\b(?:والفرين|وولفرين|ولفرين|وولفيرين)\b', 'wolverine'),
+        (r'\b(?:اونيموشا|اونموشا)\b', 'onimusha'),
+        (r'\b(?:ريانيمل|ري انمل|ريانيمل)\b', 'reanimal'),
+        (r'\b(?:فورزا)\b', 'forza'),
+        (r'\b(?:باتلفيلد|باتل فيلد|bf)\b', 'battlefield'),
+        (r'\b(?:فانتوم بليد|فانتوم بلايد)\b', 'phantom blade'),
+        (r'\b(?:اساسن كريد|اساسنز كريد|اساسين كريد|اساسنز)\b', 'assassin creed'),
+        (r'\b(?:الدن رينك|الدن رينغ|الدن رينج|الدن رنج)\b', 'elden ring'),
+        (r'\b(?:فيفا)\b', 'fc'),
+        (r'\b(?:بكجات|باكج|بكج)\b', 'بكج'),
+        (r"\bassassin s\b", 'assassin'),
+        (r"\bmarvel s\b", 'marvel'),
+    )
+    for pattern, replacement in aliases:
+        q = re.sub(pattern, replacement, q)
+    roman = {'i':'1','ii':'2','iii':'3','iv':'4','v':'5','vi':'6','vii':'7','viii':'8','ix':'9','x':'10'}
+    return ' '.join(roman.get(word, word) for word in q.split())
+
+
+def rental_search_rank(needle, title):
+    title = rental_search_normalize(title)
+    if needle == title:
+        return 0
+    if ' ' + needle + ' ' in ' ' + title + ' ':
+        return 1
+    words = title.split()
+    if all(w in words or (len(w) >= 3 and not w.isdecimal() and any(v.startswith(w) for v in words)) for w in needle.split()):
+        return 2
+    return None
+
+
+def rental_search_matches(text):
+    needle = rental_search_normalize(text)
+    if not needle or not any(ch.isalpha() for ch in needle) or len(needle) < 2:
+        return []
+    found = []
+    for i in rental_public_ids():
+        name = rental_group_name(i)
+        rank = rental_search_rank(needle, name)
+        if rank is not None:
+            found.append((rank, i, name, False))
+        elif rental_is_bundle(i):
+            # A bundle match is clearly marked, never presented as a standalone rental.
+            contained = [game for game in RENTAL_BUNDLE_TITLES[name] if rental_search_rank(needle, game) is not None]
+            if contained:
+                found.append((3, i, name, True))
+    return sorted(found)
+
+
+async def rental_search_reply(update, context, text):
+    prompt = context.user_data.get("rental_search_prompt")
+    message = update.message
+    if not prompt or not message or update.effective_chat.type != "private" or message.chat.id != prompt[0]:
+        return False
+    # Accept a plain name after pressing Search or a reply to its prompt.
+    if message.reply_to_message and not is_reply_to_rental_prompt(message, prompt[1]):
+        return False
+    context.user_data.pop("rental_search_prompt", None)
+    rows = [
+        [InlineKeyboardButton("🔎 بحث عن لعبة ثانية", callback_data="rent:search")],
+        [InlineKeyboardButton("⬅️ رجوع لقائمة الإيجار", callback_data="rent:list:0")],
+    ]
+    if time.monotonic() > prompt[2]:
+        body = "انتهت مهلة البحث. اضغط بحث عن لعبة ثانية."
+    elif len(text) > 100 or not any(ch.isalpha() for ch in text):
+        body = "اكتب اسم اللعبة فقط (بالعربي أو الإنكليزي)."
+    else:
+        matches = rental_search_matches(text)
+        if matches:
+            body = "🔎 نتائج البحث بقسم الإيجار\nاختار اللعبة حتى تشوف الأسعار والمدد وحالة الحساب.\n🟢 كلاهما متاح | 🟡 أحدهما متاح | 🔴 غير متاح"
+            if len(matches) > 12:
+                body += "\nأول 12 نتيجة؛ اكتب اسم أدق حتى تضيق البحث."
+            result_rows = []
+            for _, i, name, in_bundle in matches[:12]:
+                label = f"{name} (ضمن البكج)" if in_bundle else name
+                result_rows.append([InlineKeyboardButton(f"{rental_group_status(i)} {label}", callback_data=f"rent:game:{i}")])
+            rows = result_rows + rows
+        else:
+            body = "❌ ما لكيت لعبة مطابقة بقسم الإيجار. جرّب جزء من الاسم أو الاسم بالإنكليزي."
+    await message.reply_text(body, reply_markup=InlineKeyboardMarkup(rows))
+    return True
 
 
 def rental_public_page(i):
@@ -7487,6 +7583,17 @@ async def rental_handler(query, data, context):
     if action in ('admin','manage','set','confirm','customer','clearcustomer','stats','backup','delivered','days','campaign','saleon','saleoff') and not admin:
         await query.answer('غير مصرح',show_alert=True); return
     def b(t,d): return [[InlineKeyboardButton(t,callback_data=d)]]
+    if action == 'search':
+        if not query.message or query.message.chat.type != "private":
+            await query.answer("افتح البوت بالخاص", show_alert=True)
+            return
+        await query.answer()
+        prompt = await query.message.reply_text(
+            "🔎 اكتب اسم اللعبة اللي تريد تستأجرها (مثلاً Wolverine أو سبايدرمان).\nللإلغاء اضغط رجوع بالقائمة أو /start.",
+            reply_markup=ForceReply(selective=True),
+        )
+        context.user_data["rental_search_prompt"] = (query.message.chat.id, prompt.message_id, time.monotonic() + 300)
+        return
     if action == 'dash':
         if not admin or not query.message or query.message.chat.type != 'private':
             await query.answer('اللوحة متاحة للإدارة في المحادثة الخاصة فقط.', show_alert=True)
@@ -7583,6 +7690,7 @@ async def rental_handler(query, data, context):
         if action=='admin': rows+=b('➕ إضافة لعبة','cat:add'); rows+=b('📢 إعلان جماعي','cat:broadcast'); rows+=b('📊 الألعاب الأكثر طلباً','rent:stats'); rows+=b('💳 طرق الدفع','paycfg:menu'); rows+=b('💾 نسخة احتياطية','rent:backup')
         if action=='admin': rows+=b('🔥 إدارة خصومات الإيجار','rent:campaign')
         if action=='list' and sale_enabled: rows.insert(0, b('🔥 خصومات الإيجار','rent:sale:0')[0])
+        if action=='list': rows.insert(0, b('🔎 بحث عن لعبة للإيجار','rent:search')[0])
         if action=='list': rows+=b('🎟️ كوبوناتي','cp:mine'); rows+=b('🎁 مكافآتي','lo:mine'); rows.append([store_help_button()])
         if admin and action=='list' and query.message.chat.type == 'private': rows.insert(0, b('📊 لوحة الإيجارات','rent:dash:active:0')[0])
         if admin and action=='list': rows+=b('⚙️ إدارة التأجير','rent:admin:0'); rows+=b('🎟️ إدارة الكوبونات','cp:admin'); rows+=b('📋 طلبات الإيجار','lo:admin')
@@ -7766,6 +7874,7 @@ async def button_handler(
     context.user_data.pop("payment_config_input", None)
     context.user_data.pop("rental_customer_input", None)
     context.user_data.pop("rental_days_input", None)
+    context.user_data.pop("rental_search_prompt", None)
 
     user = query.from_user
     user_id = user.id
