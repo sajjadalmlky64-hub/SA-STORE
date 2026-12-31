@@ -105,6 +105,12 @@ ULTIMATE_PROMO_PRICES = (
     ("شهرين و50 يوم", 24000),
     ("3 أشهر", 28000),
 )
+# Owner-approved Asia prices apply to new orders in this promotion only.
+ULTIMATE_PROMO_ASIA_PRICES = {
+    "شهرين": 22000,
+    "شهرين و50 يوم": 25000,
+    "3 أشهر": 30000,
+}
 
 
 def ultimate_promo_active():
@@ -6024,6 +6030,12 @@ def store_asia_amount(base):
     return ((base + 899) // 900) * 1000
 
 
+def subscription_asia_amount(plan, duration, base):
+    if plan == ULTIMATE_PROMO_PLAN:
+        return ULTIMATE_PROMO_ASIA_PRICES.get(duration, store_asia_amount(base))
+    return store_asia_amount(base)
+
+
 def store_asia_quote(kind, order_id):
     if kind != "gp":
         return None
@@ -7123,7 +7135,7 @@ async def game_pass_order_menu(query, context):
                     (uid, plan, duration, price)
                 ).lastrowid
                 c.execute("INSERT INTO store_asia_payment_quotes(order_id,asia_amount) VALUES(?,?)",
-                          (oid, store_asia_amount(price)))
+                          (oid, subscription_asia_amount(plan, duration, price)))
         order = game_pass_order_get(oid, uid)
         await show_rental_order_menu(query, game_pass_order_details(order), game_pass_order_rows(order))
         return
@@ -8164,7 +8176,7 @@ async def button_handler(
             "🔥 خصومات Game Pass Ultimate Xbox",
             "عروض لمدة أسبوعين — حساب جديد",
             "",
-            *[f"🟢 {duration} — {amount:,} دينار" for _, _, duration, amount, _, _ in offers.values()],
+            *[f"🟢 {duration} — {amount:,} دينار\n      رصيد آسيا: {subscription_asia_amount(plan, duration, amount):,}" for _, plan, duration, amount, _, _ in offers.values()],
             "",
             ULTIMATE_PROMO_END_LABEL,
             "اختار المدة للطلب من البوت، ثم طريقة الدفع وأرسل سكرين التحويل.",
