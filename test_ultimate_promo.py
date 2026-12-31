@@ -31,9 +31,10 @@ async def run():
             q=await click("platform:xbox",ctx)
             assert "discounts:ultimate" in buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
             q=await click("discounts:ultimate",ctx)
-            assert "عروض لمدة أسبوعين" in q.edit_message_text.await_args.args[0]
-            for amount in ("22,000", "25,000", "30,000"):
-                assert f"رصيد آسيا: {amount}" in q.edit_message_text.await_args.args[0]
+            assert q.edit_message_text.await_args.args[0]=="🔥 Game Pass Ultimate Xbox\nعروض لمدة أسبوعين — حساب جديد"
+            owner=await click("discounts:ultimate",ctx,uid=999)
+            assert buttons(owner.edit_message_text.await_args.kwargs["reply_markup"])==buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
+            assert len(buttons(q.edit_message_text.await_args.kwargs["reply_markup"]))==5
             buy=buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
             offers=list(b.subscription_offers(b.ULTIMATE_PROMO_CATEGORY).values())
             assert [(x[2],x[3]) for x in offers]==[("شهرين",20000),("شهرين و50 يوم",24000),("3 أشهر",28000)]
