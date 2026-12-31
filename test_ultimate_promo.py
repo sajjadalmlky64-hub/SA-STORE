@@ -37,7 +37,7 @@ async def run():
             assert len(buttons(q.edit_message_text.await_args.kwargs["reply_markup"]))==5
             buy=buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
             offers=list(b.subscription_offers(b.ULTIMATE_PROMO_CATEGORY).values())
-            assert [(x[2],x[3]) for x in offers]==[("شهرين",20000),("شهرين و50 يوم",24000),("3 أشهر",28000)]
+            assert [(x[2],x[3]) for x in offers]==[("شهرين",20000),("75 يوم",24000),("3 أشهر",28000)]
             assert len({x[0] for x in offers})==3
             assert all("gpord:buy:"+x[0] in buy for x in offers)
             assert dict((x[2],x[3]) for x in b.subscription_offers("ultimate").values())["شهرين"]==22000
@@ -83,8 +83,8 @@ async def run():
             rev=b.game_pass_order_get(oid)[8]
             await click(f"gpord:approve:{oid}:{rev}",ctx,uid=999)
             assert b.game_pass_order_get(oid)[5]=="preparing"
-            assert "شهرين و50 يوم" in b.manual_supplier_order_text(b.game_pass_order_get(oid))
-            assert b.supplier_order_destination(None,oid,b.ULTIMATE_PROMO_PLAN,"شهرين و50 يوم") is None
+            assert "75 يوم" in b.manual_supplier_order_text(b.game_pass_order_get(oid))
+            assert b.supplier_order_destination(None,oid,b.ULTIMATE_PROMO_PLAN,"75 يوم") is None
             assert b.game_pass_order_get(oid,uid=321) is None
         with patch.object(b,"ULTIMATE_PROMO_END_UTC",datetime.now(timezone.utc)-timedelta(seconds=1)):
             assert not b.ultimate_promo_nav_rows("private")
@@ -124,6 +124,36 @@ async def run():
         assert "تحوّل: 30,000 رصيد آسيا" in q.message.reply_text.await_args.args[0]
         with sqlite3.connect(b.DB_FILE) as db:
             assert db.execute("SELECT asia_amount FROM store_asia_payment_quotes WHERE order_id=?",(ids["unselected"],)).fetchone()[0]==30000
+        # Old incorrect duration is preserved, but cannot initiate another transfer.
+        from hashlib import sha256
+        with sqlite3.connect(b.DB_FILE) as db:
+            retired_ids = {}
+            for label, method in (("untouched", None), ("selected", "asia")):
+                old_id = db.execute("INSERT INTO game_pass_orders(uid,plan,duration,price,state,method) VALUES(?,?,?,?,?,?)",
+                                    (443,b.ULTIMATE_PROMO_PLAN,"شهرين و50 يوم",24000,"awaiting_payment",method)).lastrowid
+                db.execute("INSERT INTO store_asia_payment_quotes VALUES(?,?)",(old_id,25000))
+                retired_ids[label]=old_id
+                if method: db.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?)",("gp",old_id,443,method))
+        for label, old_id in retired_ids.items():
+            q=await click(f"gpord:view:{old_id}",ctx,uid=443)
+            assert "75 يوم" in q.edit_message_text.await_args.args[0]
+            assert not any(s.startswith("paymethod:") for s in buttons(q.edit_message_text.await_args.kwargs["reply_markup"]))
+            q=await click(f"paymethod:gp:{old_id}:asia",ctx,uid=443)
+            assert q.answer.await_args.kwargs["show_alert"]
+            assert not q.message.reply_text.await_count
+            assert b.game_pass_order_get(old_id)[3]=="شهرين و50 يوم"
+        selected=retired_ids["selected"]
+        q=await click(f"payproof:gp:{selected}:asia",ctx,uid=443)
+        assert ctx.user_data["payment_proof_input"][:2]==("gp",selected)
+        u=NS(effective_user=NS(id=443),message=NS(photo=[NS(file_id="old-order-proof")],reply_text=AsyncMock()))
+        await b.game_pass_payment_proof(u,ctx,selected)
+        assert b.game_pass_order_get(selected)[5]=="review"
+        assert "75 يوم" in b.game_pass_order_details(b.game_pass_order_get(selected),True)
+        assert b.game_pass_order_get(selected)[3]=="شهرين و50 يوم"
+        with patch.object(b,"ULTIMATE_PROMO_END_UTC",datetime.now(timezone.utc)+timedelta(days=14)):
+            stale=sha256(f"{b.ULTIMATE_PROMO_CATEGORY}|شهرين و50 يوم|24000".encode()).hexdigest()[:16]
+            q=await click("gpord:buy:"+stale,ctx,uid=777)
+            assert q.answer.await_args.kwargs["show_alert"]
         print("PASS: public menus, 3 exact prices, regular prices, full checkout, duplicate click, payment proof/admin review, expiry, stale callbacks, existing orders.")
 
 def test_ultimate_promo():

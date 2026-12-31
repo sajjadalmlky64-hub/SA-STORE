@@ -101,15 +101,20 @@ ULTIMATE_PROMO_PLAN = "Game Pass Ultimate — حساب جديد (عرض)"
 ULTIMATE_PROMO_END_UTC = datetime(2027, 1, 14, 11, 15, tzinfo=timezone.utc)
 ULTIMATE_PROMO_PRICES = (
     ("شهرين", 20000),
-    ("شهرين و50 يوم", 24000),
+    ("75 يوم", 24000),
     ("3 أشهر", 28000),
 )
 # Owner-approved Asia prices apply to new orders in this promotion only.
 ULTIMATE_PROMO_ASIA_PRICES = {
     "شهرين": 22000,
-    "شهرين و50 يوم": 25000,
+    "75 يوم": 25000,
     "3 أشهر": 30000,
 }
+
+
+def retired_ultimate_duration(plan, duration):
+    # Supplier corrected this offer from the originally displayed duration to 75 days.
+    return plan == ULTIMATE_PROMO_PLAN and duration == "شهرين و50 يوم"
 
 
 def ultimate_promo_active():
@@ -6643,7 +6648,7 @@ def supplier_forward_receipt_note(oid):
 
 def manual_supplier_order_text(order):
     oid, _, plan, duration, _, state, _, _, _ = order
-    if state != "preparing" or is_store_card(plan) or plan in MOBILE_TOPUP_PLANS:
+    if state != "preparing" or is_store_card(plan) or plan in MOBILE_TOPUP_PLANS or retired_ultimate_duration(plan, duration):
         return None
     if plan in (TRADE_GAMEPASS_PLAN, ULTIMATE_PROMO_PLAN):
         return (f"📦 طلب تجهيز SA STORE | {subscription_order_ref(oid, plan)}\n"
@@ -6685,10 +6690,19 @@ def game_pass_order_rows(order, admin=False):
                 [b("💬 راسل الزبون", url=f"tg://user?id={uid}")],
                 [b("✅ تم الشحن" if plan in MOBILE_TOPUP_PLANS else "📦 تأكيد التسليم اليدوي", callback_data=f"gpord:deliver_check:{oid}:{revision}")],
             ])
+        if retired_ultimate_duration(plan, duration) and state == "review":
+            rows.append([b("💬 راسل الزبون", url=f"tg://user?id={uid}")])
         rows.append([b("⬅️ رجوع للطلبات", callback_data="gpord:admin")])
     else:
         if state == "awaiting_payment":
-            rows.extend(payment_checkout_options("gp", oid)[1])
+            if retired_ultimate_duration(plan, duration):
+                if method:
+                    rows.append([b("📸 أرسل إثبات الدفع إذا حولت سابقاً", callback_data=f"payproof:gp:{oid}:{method}")])
+                else:
+                    rows.append([b("🔥 شوف العرض المصحح", callback_data="discounts:ultimate")])
+                rows.append([b("💬 تواصل مع الإدارة", url=ORDER_URL)])
+            else:
+                rows.extend(payment_checkout_options("gp", oid)[1])
             if not method and not proof:
                 rows.append([b("إلغاء الطلب", callback_data=f"gpord:cancel:{oid}")])
         if state in ("preparing", "delivered"):
@@ -6702,13 +6716,17 @@ def game_pass_order_details(order, admin=False):
     oid, uid, plan, duration, amount, state, method, proof, revision = order
     variant = "الباقة" if plan in MOBILE_TOPUP_PLANS else "فئة البطاقة" if is_store_card(plan) else "المدة"
     text = f"🎮 طلب {subscription_order_ref(oid, plan)}\n{subscription_order_name(plan)}\n{variant}: {duration}\nالمبلغ: {amount:,} دينار عراقي\nالحالة: {sale_order_status(plan, state)}"
+    if retired_ultimate_duration(plan, duration) and state in ("awaiting_payment", "review", "preparing"):
+        text += ("\n⚠️ المدة الأصلية بالطلب غير مطابقة لتصحيح المورد (75 يوم). راجع الزبون قبل التجهيز."
+                 if admin else "\n⚠️ تم تصحيح مدة العرض الجديد إلى 75 يوم. لا تحول لهذا الطلب القديم؛ إذا حولت سابقاً أرسل الإثبات أو تواصل مع الإدارة.")
     if plan in MOBILE_TOPUP_PLANS:
         text += f"\nآيدي اللاعب: {pubg_order_player(oid) or 'غير مسجل'}"
     if admin and method:
         text += "\nطريقة الدفع: " + RENTAL_PAYMENT_METHODS.get(method, (method,))[0]
     total = payment_method_amount("gp", oid, method, amount)
     if total != amount:
-        text += f"\nالمطلوب تحويله برصيد آسيا: {total:,}\nفرق طريقة الدفع: {total - amount:,}"
+        label = "المبلغ المسجل برصيد آسيا" if retired_ultimate_duration(plan, duration) else "المطلوب تحويله برصيد آسيا"
+        text += f"\n{label}: {total:,}\nفرق طريقة الدفع: {total - amount:,}"
     if admin and state == "preparing" and subscription_delivery_state(oid) in ("sending", "uncertain"):
         text += "\nأكو محاولة تسليم ما تأكدت؛ راجع ويه الزبون قبل ما تعتبر الطلب مسلّم."
     if admin:
@@ -7311,6 +7329,9 @@ async def payment_method_callback(query, context, data):
     if not order or not method or (kind == "gp" and gp_plan_without_asia(order[0]) and key == "asia"):
         await query.answer("الطلب أو طريقة الدفع مو متاحة حالياً", show_alert=True)
         return
+    if kind == "gp" and retired_ultimate_duration(order[0], order[2]):
+        await query.answer("تصححت مدة العرض إلى 75 يوم. لا تحول لهذا الطلب القديم. راجع طلباتي أو الإدارة.", show_alert=True)
+        return
     label, number = method
     with sqlite3.connect(DB_FILE) as c:
         if kind == "gp" and order[0] == ULTIMATE_PROMO_PLAN:
@@ -7383,6 +7404,11 @@ async def payment_proof_prompt(query, context, data):
         return
     chosen = chosen_payment_method(kind, order_id, uid)
     key = parts[3] if len(parts) == 4 else None
+    if kind == "gp" and retired_ultimate_duration(order[0], order[2]):
+        if not chosen or (key is not None and key != chosen):
+            await query.answer("الطلب قديم؛ لا تحول. تواصل مع الإدارة.", show_alert=True)
+            return
+        key = chosen
     if kind == "gp" and gp_plan_without_asia(order[0]) and (key == "asia" or chosen == "asia"):
         await query.answer("رصيد آسيا غير متاح لهالطلب.", show_alert=True)
         return
