@@ -95,6 +95,28 @@ GAME_PASS_PRODUCTS = {
     },
 }
 
+# Public, time-limited Ultimate offer; regular and wholesale prices are unchanged.
+ULTIMATE_PROMO_CATEGORY = "ultimate_promo_202701"
+ULTIMATE_PROMO_PLAN = "Game Pass Ultimate — حساب جديد (عرض)"
+ULTIMATE_PROMO_END_UTC = datetime(2027, 1, 14, 11, 15, tzinfo=timezone.utc)
+ULTIMATE_PROMO_END_LABEL = "ينتهي العرض يوم 14/1/2027 الساعة 2:15 ظهراً بتوقيت العراق."
+ULTIMATE_PROMO_PRICES = (
+    ("شهرين", 20000),
+    ("شهرين و50 يوم", 24000),
+    ("3 أشهر", 28000),
+)
+
+
+def ultimate_promo_active():
+    return datetime.now(timezone.utc) < ULTIMATE_PROMO_END_UTC
+
+
+def ultimate_promo_nav_rows(chat_type):
+    if chat_type != "private" or not ultimate_promo_active():
+        return []
+    return [[InlineKeyboardButton("🔥 الخصومات — Game Pass Ultimate", callback_data="discounts:ultimate")]]
+
+
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN غير موجود في Variables")
 
@@ -3802,6 +3824,7 @@ async def start(
         [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
     ]
     buttons.append([steam_nav_button()])
+    buttons.extend(ultimate_promo_nav_rows(update.effective_chat.type))
     buttons.extend(trade_nav_rows(update.effective_user.id, update.effective_chat.type))
     if update.effective_chat.type == "private":
         buttons.append([InlineKeyboardButton("📱 شحن ألعاب الموبايل", callback_data="pubg:menu")])
@@ -6152,7 +6175,7 @@ def subscriptions_menu_rows():
     b = InlineKeyboardButton
     xbox = [[b(SUBSCRIPTION_CATEGORIES[key], callback_data=f"gpass:{key}")] for key in GAME_PASS_PRODUCTS]
     ps = [[b(SUBSCRIPTION_CATEGORIES[f"psplus:{key}"], callback_data=f"psplus:{key}")] for key in PS_PLUS_PLANS]
-    return xbox + ps + [
+    return ultimate_promo_nav_rows("private") + xbox + ps + [
         [b("📋 طلباتي", callback_data="gpord:mine")],
         [b("⬅️ رجوع لاختيار المنصة", callback_data="platform:choose")],
     ]
@@ -6195,6 +6218,11 @@ def subscription_offers(category=None, conn=None):
             continue
         for duration, thousands in zip(("شهر", "3 أشهر", "12 شهر"), (month, quarter, year)):
             put(key, "UA", f"PlayStation Plus — {title} — أوكراني", duration, thousands * 1000)
+    if category in (None, ULTIMATE_PROMO_CATEGORY) and ultimate_promo_active():
+        for duration, price in ULTIMATE_PROMO_PRICES:
+            identity = sha256(f"{ULTIMATE_PROMO_CATEGORY}|{duration}".encode()).hexdigest()[:16]
+            quote = sha256(f"{ULTIMATE_PROMO_CATEGORY}|{duration}|{price}".encode()).hexdigest()[:16]
+            offers[identity] = (quote, ULTIMATE_PROMO_PLAN, duration, price, ULTIMATE_PROMO_CATEGORY, price)
     if category in (None, "pscards:tr"):
         for amount_try, price_iqd in PS_TURKISH_CARDS:
             put("pscards:tr", "TR", PS_TURKISH_CARD_PLAN, f"{amount_try:,} ليرة تركية", price_iqd)
@@ -6487,7 +6515,7 @@ async def subscription_delivery_input(update, context):
 
 # Forward only explicitly approved, new catalog subscriptions to the tested group.
 def supplier_order_destination(connection, oid, plan, duration):
-    if plan in MOBILE_TOPUP_PLANS:
+    if plan in MOBILE_TOPUP_PLANS or plan == ULTIMATE_PROMO_PLAN:
         return None
     if os.getenv("SA_SUPPLIER_FORWARD_READY") != "1":
         return None
@@ -6581,7 +6609,7 @@ def manual_supplier_order_text(order):
     oid, _, plan, duration, _, state, _, _, _ = order
     if state != "preparing" or is_store_card(plan) or plan in MOBILE_TOPUP_PLANS:
         return None
-    if plan == TRADE_GAMEPASS_PLAN:
+    if plan in (TRADE_GAMEPASS_PLAN, ULTIMATE_PROMO_PLAN):
         return (f"📦 طلب تجهيز SA STORE | {subscription_order_ref(oid, plan)}\n"
                 f"Game Pass Ultimate — حساب جديد\nالمدة: {duration}\nدفعة الزبون مؤكدة من سجاد.")
     with sqlite3.connect(DB_FILE) as c:
@@ -7949,6 +7977,7 @@ async def button_handler(
                 [InlineKeyboardButton("🎮 PlayStation", callback_data="platform:playstation")],
                 [InlineKeyboardButton("🟢 Xbox", callback_data="platform:xbox")],
                 [steam_nav_button()],
+                *ultimate_promo_nav_rows(query.message.chat.type),
                 *trade_nav_rows(query.from_user.id, query.message.chat.type),
             ])
         )
@@ -7982,6 +8011,7 @@ async def button_handler(
             )
             buttons = [
                 [InlineKeyboardButton("🔎 أسعار الألعاب", callback_data="xbprice:search")],
+                *ultimate_promo_nav_rows(query.message.chat.type),
                 [InlineKeyboardButton("🛒 اشتراكات Game Pass", callback_data="gpass_menu")],
                 *([[InlineKeyboardButton("🇹🇷 أسعار بطاقات Xbox التركية", callback_data="xbcards:tr")]] if XBOX_TURKISH_CARDS else []),
                 [store_help_button()],
@@ -8121,8 +8151,34 @@ async def button_handler(
         await game_pass_order_menu(query, context)
         return
 
+    if data == "discounts:ultimate":
+        if query.message.chat.type != "private":
+            await query.answer("افتح البوت بالخاص.", show_alert=True)
+            return
+        offers = subscription_offers(ULTIMATE_PROMO_CATEGORY)
+        back = [[InlineKeyboardButton("⬅️ رجوع إلى Xbox", callback_data="platform:xbox")]]
+        if not offers:
+            await show_rental_order_menu(query, "انتهى عرض Game Pass Ultimate.", back)
+            return
+        lines = [
+            "🔥 خصومات Game Pass Ultimate Xbox",
+            "عروض لمدة أسبوعين — حساب جديد",
+            "",
+            *[f"🟢 {duration} — {amount:,} دينار" for _, _, duration, amount, _, _ in offers.values()],
+            "",
+            ULTIMATE_PROMO_END_LABEL,
+            "اختار المدة للطلب من البوت، ثم طريقة الدفع وأرسل سكرين التحويل.",
+        ]
+        await show_rental_order_menu(query, "\n".join(lines), [
+            *subscription_checkout_buttons(offers),
+            *subscription_orders_menu_buttons(query),
+            *back,
+        ])
+        return
+
     if data == "gpass_menu":
         buttons = [
+            *ultimate_promo_nav_rows(query.message.chat.type),
             [InlineKeyboardButton("🎮 Game Pass Ultimate XBOX", callback_data="gpass:ultimate")],
             [InlineKeyboardButton("💻 Game Pass PC", callback_data="gpass:pc")],
             [InlineKeyboardButton("🎮 Game Pass Core XBOX", callback_data="gpass:core")],

@@ -1,0 +1,86 @@
+import asyncio
+import os
+import sqlite3
+import tempfile
+from datetime import datetime, timezone, timedelta
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("BOT_TOKEN", "123:TEST")
+os.environ.setdefault("ADMIN_CHAT_ID", "999")
+import bot as b
+
+def query(data, uid=123, chat_type="private"):
+    message = NS(chat=NS(type=chat_type), text="menu", reply_text=AsyncMock(return_value=NS(message_id=91)))
+    return NS(data=data, from_user=NS(id=uid), message=message, answer=AsyncMock(), edit_message_text=AsyncMock())
+
+def buttons(markup):
+    return [x.callback_data for row in markup.inline_keyboard for x in row if x.callback_data]
+
+async def click(data, context, uid=123, chat_type="private"):
+    q=query(data, uid, chat_type)
+    await b.button_handler(NS(callback_query=q), context)
+    return q
+
+async def run():
+    with tempfile.TemporaryDirectory() as temp, patch.object(b,"DB_FILE",temp+"/orders.db"), patch.object(b,"ADMIN_CHAT_ID",999), patch.dict(os.environ,{"SA_PAY_ZAIN_CASH":"07700000000", "SA_PAY_ASIACELL":"07800000000", "SA_PAY_QI_CARD":"1234567890", "SA_PAY_FIB":"07711111111"}):
+        b.init_database()
+        ctx=NS(user_data={}, bot=NS(send_message=AsyncMock(), send_photo=AsyncMock()))
+        with patch.object(b, "ULTIMATE_PROMO_END_UTC", datetime.now(timezone.utc)+timedelta(days=14)):
+            # Public menus and fixed price offers, separate from regular subscriptions.
+            q=await click("platform:xbox",ctx)
+            assert "discounts:ultimate" in buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
+            q=await click("discounts:ultimate",ctx)
+            assert "عروض لمدة أسبوعين" in q.edit_message_text.await_args.args[0]
+            buy=buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
+            offers=list(b.subscription_offers(b.ULTIMATE_PROMO_CATEGORY).values())
+            assert [(x[2],x[3]) for x in offers]==[("شهرين",20000),("شهرين و50 يوم",24000),("3 أشهر",28000)]
+            assert len({x[0] for x in offers})==3
+            assert all("gpord:buy:"+x[0] in buy for x in offers)
+            assert dict((x[2],x[3]) for x in b.subscription_offers("ultimate").values())["شهرين"]==22000
+            assert dict((x[2],x[3]) for x in b.subscription_offers("ultimate").values())["3 أشهر"]==32000
+            qg=await click("discounts:ultimate",ctx,chat_type="group")
+            assert not qg.edit_message_text.await_count
+            for x in offers:
+                q=await click("gpord:buy:"+x[0],ctx)
+                assert "طريقة" not in q.answer.await_args.kwargs
+                assert f"{x[3]:,}" in q.edit_message_text.await_args.args[0]
+                assert any("paymethod:gp:" in s for s in buttons(q.edit_message_text.await_args.kwargs["reply_markup"]))
+            with sqlite3.connect(b.DB_FILE) as db:
+                rows=db.execute("SELECT id, duration, price FROM game_pass_orders ORDER BY id").fetchall()
+                assert [(d,p) for _,d,p in rows]==[(x[2],x[3]) for x in offers]
+                oid=rows[1][0]
+            # Duplicate click uses existing order; exact amount, proof, and manual review.
+            await click("gpord:buy:"+offers[1][0],ctx)
+            with sqlite3.connect(b.DB_FILE) as db: assert db.execute("SELECT COUNT(*) FROM game_pass_orders").fetchone()[0]==3
+            q=await click(f"paymethod:gp:{oid}:zain",ctx)
+            assert "24,000" in q.message.reply_text.await_args.args[0]
+            q=await click(f"payproof:gp:{oid}:zain",ctx)
+            assert ctx.user_data["payment_proof_input"][:2]==("gp",oid)
+            u=NS(effective_user=NS(id=123),message=NS(photo=[NS(file_id="mock-proof")],reply_text=AsyncMock()))
+            await b.game_pass_payment_proof(u,ctx,oid)
+            assert b.game_pass_order_get(oid)[5:8]==("review","zain","mock-proof")
+            assert ctx.bot.send_photo.await_args.args[:2]==(999,"mock-proof")
+            rev=b.game_pass_order_get(oid)[8]
+            await click(f"gpord:approve:{oid}:{rev}",ctx,uid=999)
+            assert b.game_pass_order_get(oid)[5]=="preparing"
+            assert "شهرين و50 يوم" in b.manual_supplier_order_text(b.game_pass_order_get(oid))
+            assert b.supplier_order_destination(None,oid,b.ULTIMATE_PROMO_PLAN,"شهرين و50 يوم") is None
+            assert b.game_pass_order_get(oid,uid=321) is None
+        with patch.object(b,"ULTIMATE_PROMO_END_UTC",datetime.now(timezone.utc)-timedelta(seconds=1)):
+            assert not b.ultimate_promo_nav_rows("private")
+            assert not b.subscription_offers(b.ULTIMATE_PROMO_CATEGORY)
+            q=await click("discounts:ultimate",ctx)
+            assert "انتهى" in q.edit_message_text.await_args.args[0]
+            q=await click("gpord:buy:"+offers[0][0],ctx,uid=777)
+            assert q.answer.await_args.kwargs["show_alert"]
+            assert b.game_pass_order_get(oid)[5]=="preparing"
+            assert b.manual_supplier_order_text(b.game_pass_order_get(oid))
+            assert len(b.subscription_offers("ultimate"))==9
+        print("PASS: public menus, 3 exact prices, regular prices, full checkout, duplicate click, payment proof/admin review, expiry, stale callbacks, existing orders.")
+
+def test_ultimate_promo():
+    asyncio.run(run())
+
+if __name__ == '__main__':
+    test_ultimate_promo()
