@@ -32,6 +32,8 @@ async def run():
             assert "discounts:ultimate" in buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
             q=await click("discounts:ultimate",ctx)
             assert "عروض لمدة أسبوعين" in q.edit_message_text.await_args.args[0]
+            for amount in ("22,000", "25,000", "30,000"):
+                assert f"رصيد آسيا: {amount}" in q.edit_message_text.await_args.args[0]
             buy=buttons(q.edit_message_text.await_args.kwargs["reply_markup"])
             offers=list(b.subscription_offers(b.ULTIMATE_PROMO_CATEGORY).values())
             assert [(x[2],x[3]) for x in offers]==[("شهرين",20000),("شهرين و50 يوم",24000),("3 أشهر",28000)]
@@ -50,9 +52,25 @@ async def run():
                 rows=db.execute("SELECT id, duration, price FROM game_pass_orders ORDER BY id").fetchall()
                 assert [(d,p) for _,d,p in rows]==[(x[2],x[3]) for x in offers]
                 oid=rows[1][0]
+                assert [b.store_asia_quote("gp",row[0]) for row in rows]==[22000,25000,30000]
+            # All Asia checkout amounts, independently verified from actual payment prompts.
+            for (order_id, _, _), amount in zip(rows, (22000,25000,30000)):
+                aq=await click(f"paymethod:gp:{order_id}:asia",ctx)
+                assert f"تحوّل: {amount:,} رصيد آسيا" in aq.message.reply_text.await_args.args[0]
+                assert b.store_asia_quote("gp",order_id)==amount
+            # Existing selected quote is preserved, regardless of subsequent catalog changes.
+            with patch.dict(b.ULTIMATE_PROMO_ASIA_PRICES, {"شهرين":21000}):
+                aq=await click(f"paymethod:gp:{rows[0][0]}:asia",ctx)
+                assert "تحوّل: 22,000 رصيد آسيا" in aq.message.reply_text.await_args.args[0]
+            # Ordinary Ultimate uses the original rounded conversion.
+            normal=next(x for x in b.subscription_offers("ultimate").values() if x[2]=="شهرين")
+            award=await click("gpord:buy:"+normal[0],ctx,uid=222)
+            with sqlite3.connect(b.DB_FILE) as db:
+                regular_id=db.execute("SELECT id FROM game_pass_orders WHERE uid=222").fetchone()[0]
+            assert b.store_asia_quote("gp",regular_id)==25000
             # Duplicate click uses existing order; exact amount, proof, and manual review.
             await click("gpord:buy:"+offers[1][0],ctx)
-            with sqlite3.connect(b.DB_FILE) as db: assert db.execute("SELECT COUNT(*) FROM game_pass_orders").fetchone()[0]==3
+            with sqlite3.connect(b.DB_FILE) as db: assert db.execute("SELECT COUNT(*) FROM game_pass_orders WHERE uid=123").fetchone()[0]==3
             q=await click(f"paymethod:gp:{oid}:zain",ctx)
             assert "24,000" in q.message.reply_text.await_args.args[0]
             q=await click(f"payproof:gp:{oid}:zain",ctx)
