@@ -99,7 +99,6 @@ GAME_PASS_PRODUCTS = {
 ULTIMATE_PROMO_CATEGORY = "ultimate_promo_202701"
 ULTIMATE_PROMO_PLAN = "Game Pass Ultimate — حساب جديد (عرض)"
 ULTIMATE_PROMO_END_UTC = datetime(2027, 1, 14, 11, 15, tzinfo=timezone.utc)
-ULTIMATE_PROMO_END_LABEL = "ينتهي العرض يوم 14/1/2027 الساعة 2:15 ظهراً بتوقيت العراق."
 ULTIMATE_PROMO_PRICES = (
     ("شهرين", 20000),
     ("شهرين و50 يوم", 24000),
@@ -8172,20 +8171,12 @@ async def button_handler(
         if not offers:
             await show_rental_order_menu(query, "انتهى عرض Game Pass Ultimate.", back)
             return
-        lines = [
-            "🔥 خصومات Game Pass Ultimate Xbox",
-            "عروض لمدة أسبوعين — حساب جديد",
-            "",
-            *[f"🟢 {duration} — {amount:,} دينار\n      رصيد آسيا: {subscription_asia_amount(plan, duration, amount):,}" for _, plan, duration, amount, _, _ in offers.values()],
-            "",
-            ULTIMATE_PROMO_END_LABEL,
-            "اختار المدة للطلب من البوت، ثم طريقة الدفع وأرسل سكرين التحويل.",
-        ]
-        await show_rental_order_menu(query, "\n".join(lines), [
-            *subscription_checkout_buttons(offers),
-            *subscription_orders_menu_buttons(query),
-            *back,
-        ])
+        await show_rental_order_menu(query,
+            "🔥 Game Pass Ultimate Xbox\nعروض لمدة أسبوعين — حساب جديد", [
+                *subscription_checkout_buttons(offers),
+                [InlineKeyboardButton("📋 طلباتي", callback_data="gpord:mine")],
+                *back,
+            ])
         return
 
     if data == "gpass_menu":
