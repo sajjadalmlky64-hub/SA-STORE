@@ -96,6 +96,34 @@ async def run():
             assert b.game_pass_order_get(oid)[5]=="preparing"
             assert b.manual_supplier_order_text(b.game_pass_order_get(oid))
             assert len(b.subscription_offers("ultimate"))==9
+        # Simulate quotes saved before the Asia update; no bulk migration.
+        with sqlite3.connect(b.DB_FILE) as db:
+            ids = {}
+            for label, plan, duration, price, state, method, proof, prior_quote in (
+                ("unselected", b.ULTIMATE_PROMO_PLAN, "3 أشهر", 28000, "awaiting_payment", None, None, 32000),
+                ("selected", b.ULTIMATE_PROMO_PLAN, "3 أشهر", 28000, "awaiting_payment", "asia", None, 32000),
+                ("review", b.ULTIMATE_PROMO_PLAN, "3 أشهر", 28000, "review", "asia", "proof", 32000),
+                ("delivered", b.ULTIMATE_PROMO_PLAN, "3 أشهر", 28000, "delivered", "asia", None, 32000),
+                ("regular", "Game Pass Ultimate", "3 أشهر", 32000, "awaiting_payment", None, None, 36000),
+                ("prior_choice", b.ULTIMATE_PROMO_PLAN, "3 أشهر", 28000, "awaiting_payment", None, None, 32000),
+            ):
+                new_id = db.execute("INSERT INTO game_pass_orders(uid,plan,duration,price,state,method,proof) VALUES(?,?,?,?,?,?,?)",
+                                    (432,plan,duration,price,state,method,proof)).lastrowid
+                db.execute("INSERT INTO store_asia_payment_quotes VALUES(?,?)",(new_id,prior_quote))
+                ids[label]=new_id
+            db.execute("INSERT INTO rental_payment_choices VALUES(?,?,?,?)",("gp",ids["prior_choice"],432,"asia"))
+        assert b.store_asia_quote("gp",ids["unselected"])==30000
+        with sqlite3.connect(b.DB_FILE) as db:
+            assert db.execute("SELECT asia_amount FROM store_asia_payment_quotes WHERE order_id=?",(ids["unselected"],)).fetchone()[0]==32000
+        for label in ("selected","review","delivered","prior_choice"):
+            assert b.store_asia_quote("gp",ids[label])==32000
+        assert b.store_asia_quote("gp",ids["regular"])==36000
+        q=await click(f"gpord:view:{ids['unselected']}",ctx,uid=432)
+        assert any("30,000" in btn.text for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard for btn in row)
+        q=await click(f"paymethod:gp:{ids['unselected']}:asia",ctx,uid=432)
+        assert "تحوّل: 30,000 رصيد آسيا" in q.message.reply_text.await_args.args[0]
+        with sqlite3.connect(b.DB_FILE) as db:
+            assert db.execute("SELECT asia_amount FROM store_asia_payment_quotes WHERE order_id=?",(ids["unselected"],)).fetchone()[0]==30000
         print("PASS: public menus, 3 exact prices, regular prices, full checkout, duplicate click, payment proof/admin review, expiry, stale callbacks, existing orders.")
 
 def test_ultimate_promo():

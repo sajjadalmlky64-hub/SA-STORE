@@ -6039,8 +6039,33 @@ def store_asia_quote(kind, order_id):
     if kind != "gp":
         return None
     with sqlite3.connect(DB_FILE) as c:
-        row = c.execute("SELECT asia_amount FROM store_asia_payment_quotes WHERE order_id=?", (order_id,)).fetchone()
-        return row[0] if row else None
+        row = c.execute(
+            "SELECT q.asia_amount,o.plan,o.duration,o.state,o.method,o.proof,"
+            "EXISTS(SELECT 1 FROM rental_payment_choices p WHERE p.kind='gp' AND p.order_id=o.id AND p.uid=o.uid) "
+            "FROM store_asia_payment_quotes q LEFT JOIN game_pass_orders o ON o.id=q.order_id "
+            "WHERE q.order_id=?", (order_id,)
+        ).fetchone()
+    if not row:
+        return None
+    amount, plan, duration, state, method, proof, prior_choice = row
+    # Old untouched promo orders show the lower current quote. Transfer details
+    # are never repriced once a payment method or proof has been recorded.
+    if plan == ULTIMATE_PROMO_PLAN and state == "awaiting_payment" and method is None and proof is None and not prior_choice:
+        return min(amount, ULTIMATE_PROMO_ASIA_PRICES.get(duration, amount))
+    return amount
+
+
+def freeze_unselected_promo_asia_quote(conn, order_id, uid):
+    # Atomically save the displayed lower amount before showing transfer details.
+    for duration, amount in ULTIMATE_PROMO_ASIA_PRICES.items():
+        conn.execute(
+            "UPDATE store_asia_payment_quotes SET asia_amount=? "
+            "WHERE order_id=? AND asia_amount>? AND EXISTS ("
+            "SELECT 1 FROM game_pass_orders o WHERE o.id=? AND o.uid=? AND o.plan=? AND o.duration=? "
+            "AND o.state='awaiting_payment' AND o.method IS NULL AND o.proof IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM rental_payment_choices p WHERE p.kind='gp' AND p.order_id=o.id AND p.uid=o.uid))",
+            (amount, order_id, amount, order_id, uid, ULTIMATE_PROMO_PLAN, duration),
+        )
 
 
 def payment_method_amount(kind, order_id, method, base):
@@ -7288,6 +7313,9 @@ async def payment_method_callback(query, context, data):
         return
     label, number = method
     with sqlite3.connect(DB_FILE) as c:
+        if kind == "gp" and order[0] == ULTIMATE_PROMO_PLAN:
+            c.execute("BEGIN IMMEDIATE")
+            freeze_unselected_promo_asia_quote(c, order_id, uid)
         active = kind != "gp" or c.execute(
             "UPDATE game_pass_orders SET method=? WHERE id=? AND uid=? AND state='awaiting_payment'",
             (key, order_id, uid)
